@@ -6,12 +6,13 @@ import Icon from './Icon';
 
 interface Props {
   onSuccess: (profile: CanvasProfile) => void;
+  onCancel?: () => void;
   notice?: string | null;
   theme: Theme;
   onToggleTheme: () => void;
 }
 
-export default function LoginView({ onSuccess, notice, theme, onToggleTheme }: Props) {
+export default function LoginView({ onSuccess, onCancel, notice, theme, onToggleTheme }: Props) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [rememberedFor, setRememberedFor] = useState('');
@@ -153,9 +154,9 @@ export default function LoginView({ onSuccess, notice, theme, onToggleTheme }: P
 
         <h1 className="login-title">登录统一身份认证</h1>
         <p className="login-desc">
-          使用你的复旦 UIS 学号和密码登录，数据直接来自 eLearning（Canvas）官方接口。
+          使用复旦 UIS 账号同时连接 eLearning 和教务系统。
           <br />
-          密码用于连接复旦认证服务器；开启记住密码后，使用系统安全存储保存在本机。
+          密码仅用于复旦统一认证。遇到验证码或二次验证时需要手动完成。
         </p>
 
         {notice && <div className="alert alert-warn">{notice}</div>}
@@ -222,12 +223,13 @@ export default function LoginView({ onSuccess, notice, theme, onToggleTheme }: P
 
         <label className="checkbox">
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-          记住密码（使用 Windows 凭据加密后保存在本机）
+          记住密码（Windows 本机加密，会话过期时自动重新登录）
         </label>
 
         <button type="submit" className="btn btn-primary" aria-busy={busy} style={{ width: '100%', padding: '11px' }} disabled={busy}>
           {busy ? '请稍候…' : '登录'}
         </button>
+        {onCancel && <button type="button" className="btn" disabled={busy} onClick={onCancel}>返回看板</button>}
 
         {stage && (
           <div className="loading-line" role="status" style={{ marginTop: 14, justifyContent: 'center' }}>

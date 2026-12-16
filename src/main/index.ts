@@ -26,6 +26,12 @@ import { pathToFileURL } from "node:url";
 import { validateIpc, safeExternalUrl } from "./ipc-security.ts";
 import { CredentialStore, publicPreferences, preferencePatch } from "./credentials.ts";
 import { LectureService } from "./lectures/service.ts";
+import { desktopWidget } from "./widget.ts";
+import { fetchFinals, ExamError, ExamLoginRequired } from "./exam-source.ts";
+import { expiredCanvas, linkPortal, portalCookies, RenewalQueue, schoolLogin } from "./school-auth.ts";
+import { syncFinals } from "../core/finals.ts";
+import { randomUUID } from "node:crypto";
+let widget: ReturnType<typeof desktopWidget> | undefined;
 import { ReviewAI } from './review-ai.ts';
 import { previewSchedule } from '../core/review.ts';
 import { parseLectureKey, type CourseIntroduction, type LectureConnectInput, type LectureRef } from "../core/lectures.ts";
@@ -272,6 +278,131 @@ function fail(err: unknown): IpcErr {
 let pendingRefresh: Promise<Snapshot> | null = null;
 let pendingRefreshEpoch = -1;
 let accountEpoch = 0;
+let renewals = new RenewalQueue();
+let portalLink: Promise<boolean> | undefined;
+function canRenew() {
+  if (!snapshot || DEMO || quitting) return false;
+  const p=readPrefs();
+  return !!(p.username && p.username===snapshot.profile.login_id && p.rememberPassword &&
+    p.encryptedPassword && !credentials().get('renewalPaused:'+snapshot.profile.id));
+}
+async function renew(service:'canvas'|'portal') {
+  const epoch=accountEpoch, account=snapshot?.profile.id, prefs=readPrefs();
+  const current=()=>epoch===accountEpoch && snapshot?.profile.id===account &&
+    readPrefs().encryptedPassword===prefs.encryptedPassword && canRenew();
+  if (!current()) throw new LoginError('session_expired','请在设置中重新登录。');
+  try {
+    return await renewals.run(service,current,async()=>{
+      const password=readPasswordBlob(prefs);
+      if (!password) throw new LoginError('session_expired','本机无法读取已保存密码。');
+      return schoolLogin(service,prefs.username!,password,current);
+    },()=>credentials().set('renewalPaused:'+account,'1'));
+  } catch {
+    throw new LoginError('session_expired',canRenew()?'自动登录未完成，稍后重试。':'自动登录已暂停，请在设置中重新登录并完成学校验证。');
+  }
+}
+async function canvasSession() {
+  const epoch=accountEpoch;
+  let jar=currentJar();
+  let profile:CanvasProfile|undefined;
+  if(jar) {
+    const client=makeClient(jar);
+    try { profile=await client.getProfile(); }
+    catch(e) {
+      const last=client.http.trace.at(-1);
+      const redirected=last?.status===200 && new URL(last.url).origin==='https://id.fudan.edu.cn';
+      if(!redirected && !expiredCanvas(e)) throw e;
+    }
+  }
+  if(epoch!==accountEpoch) throw Error('账号已切换');
+  const expired=!profile;
+  if(expired) {
+    jar=await renew('canvas');
+    profile=await makeClient(jar).getProfile();
+  }
+  if(epoch!==accountEpoch) throw Error('账号已切换');
+  if(!profile || !jar || !Number.isSafeInteger(profile.id) ||
+      (snapshot && snapshot.profile.id!==profile.id)) {
+    syncPaused=true;
+    throw new LoginError('session_expired','学校会话与当前账号不一致，请重新登录。');
+  }
+  if(expired) {
+    if(!canRenew() || profile.login_id!==readPrefs().username) throw Error('自动登录已关闭或账号不匹配');
+    saveSession(sessionPath(),jar,{username:profile.login_id,displayName:profile.name});
+  }
+  syncPaused=false;
+  return {jar,profile};
+}
+let examRequest: AbortController | undefined;
+let examStatus = '';
+let examWarning = '';
+let connectOnStart = process.argv.includes('--connect-exams');
+function resetExams(keep?:number) {
+  renewals = new RenewalQueue();
+  portalLink = undefined;
+  examRequest?.abort();
+  examRequest = undefined;
+  examStatus = '';
+  examWarning = '';
+  if (!DEMO && snapshot && snapshot.profile.id!==keep) credentials().set('exam:'+snapshot.profile.id, undefined);
+}
+async function checkExams(interactive = false) {
+  if (DEMO || !snapshot) return;
+  if (examRequest && !interactive) return;
+  examRequest?.abort();
+  const controller = examRequest = new AbortController();
+  const id = snapshot.profile.id, epoch = accountEpoch;
+  const current = () => !controller.signal.aborted && epoch===accountEpoch && snapshot?.profile.id===id;
+  const key = 'exam:'+id;
+  try {
+    const linking=portalLink;
+    const linked=linking ? await linking : undefined;
+    if(linking && portalLink===linking) portalLink=undefined;
+    if(!current()) return;
+    const saved = credentials().get(key);
+    const auth = loadSession(sessionPath());
+    const jar = auth?.file.username && auth.file.username===snapshot.profile.login_id ? auth.jar : null;
+    const login=snapshot.profile.login_id || String(id);
+    let result;
+    try { result=await fetchFinals(login,saved,jar,interactive,controller.signal); }
+    catch(e) {
+      if (!(e instanceof ExamLoginRequired) || interactive || !current() || linked!==undefined || !canRenew()) throw e;
+      const renewed=portalCookies(await renew('portal'));
+      if(!current() || !canRenew()) return;
+      result=await fetchFinals(login,renewed,null,false,controller.signal);
+    }
+    if (!current()) return;
+    const store = workspaceStore(), old = store.read(id);
+    const now = new Date().toISOString();
+    if (saved!==result.cookies) credentials().set(key,result.cookies);
+    let data;
+    try { data = syncFinals(snapshot!,old,result.rows,now,randomUUID); }
+    catch { throw new ExamError('教务已连接，但考试表格格式或学期不符，原安排已保留'); }
+    if (JSON.stringify(old)!==JSON.stringify(data)) {
+      store.write(data);
+      mainWindow?.webContents.send('workspace:updated');
+      void widget?.refresh();
+      const changes = data.changes.filter(c=>c.kind==='exam' && !old.changes.some(o=>c.id===o.id));
+      if (!notificationBatchDepth && changes.length && readPrefs().changeNotifications)
+        notify(`${changes.length} 条考试安排更新`, '打开变化中心核对时间和地点', id, {page:'changes',batch:changes[0].batch});
+    }
+    examStatus = `已核对 ${result.rows.length} 场考试 · ${new Date().toLocaleString('zh-CN')}`;
+    if (examWarning) {
+      examWarning = '';
+      mainWindow?.webContents.send('workspace:updated');
+    }
+  } catch (e) {
+    if (!current()) return;
+    examStatus = e instanceof ExamError || e instanceof LoginError ? e.message : '教务系统未能完成同步，原安排已保留。请检查网络或重新连接';
+    if(examWarning!==examStatus) {
+      examWarning=examStatus;
+      mainWindow?.webContents.send('workspace:updated');
+    }
+    return examStatus;
+  } finally {
+    if (examRequest===controller) examRequest=undefined;
+  }
+}
 const reviewAI = new ReviewAI({
   config: () => readPrefs().llm ?? DEFAULT_LLM,
   current: id => activeAccount() === id,
@@ -300,7 +431,7 @@ function lectures(): LectureService {
     },
     unprotect: value => safeStorage.decryptString(Buffer.from(value, "base64")),
     isCurrent: id => snapshot?.profile.id === id,
-    onUpdated: () => mainWindow?.webContents.send("lectures:updated"),
+    onUpdated: () => { mainWindow?.webContents.send("lectures:updated"); void widget?.refresh(); },
     onResources: (id, resources) => {
       if (snapshot?.profile.id !== id) throw new Error("账号已切换");
       const store = workspaceStore();
@@ -328,13 +459,15 @@ async function synchronize(force: boolean, full = false, includeCanvas = true): 
   const work = async () => {
     notificationBatchDepth++;
     try {
-      const [canvas, notes] = await Promise.allSettled([
-        includeCanvas ? refreshSnapshot(force, full) : Promise.resolve(snapshot),
+      const canvasWork = includeCanvas ? refreshSnapshot(force, full) : Promise.resolve(snapshot);
+      const [canvas, notes, exams] = await Promise.allSettled([
+        canvasWork,
         (async () => {
           if (!id) return;
           const state = await lectures().state(id);
           if (state.configured && !state.locked) return lectures().sync(id);
         })(),
+        id ? checkExams() : canvasWork.then(()=>epoch===accountEpoch ? checkExams() : undefined),
       ]);
       if (epoch !== accountEpoch) throw new Error("账号已切换，请重新同步");
       if (id && readPrefs().changeNotifications) {
@@ -344,7 +477,10 @@ async function synchronize(force: boolean, full = false, includeCanvas = true): 
       if (canvas.status === "rejected") throw canvas.reason;
       if (!canvas.value) throw new Error("请先加载账号");
       const issue = notes.status === "rejected" ? String(notes.reason) : notes.value?.error;
-      return issue ? { ...canvas.value, warnings: [...canvas.value.warnings, `课堂笔记：${issue}`] } : canvas.value;
+      const warnings = [...canvas.value.warnings];
+      if (issue) warnings.push(`课堂笔记：${issue}`);
+      if (exams.status==='fulfilled' && exams.value) warnings.push('期末考试：'+exams.value);
+      return {...canvas.value,warnings};
     } finally { notificationBatchDepth--; }
   };
   const operation = work();
@@ -388,23 +524,12 @@ async function performRefresh(
     return snapshot;
   }
 
-  const jar = currentJar();
-  if (!jar) throw new LoginError("session_expired", "尚未登录。");
-
   if (!force && snapshot) return snapshot;
 
   refreshing = true;
   try {
+    const {jar,profile}=await canvasSession();
     const client = makeClient(jar);
-    const profile = await verifySession(client);
-    if (!profile) {
-      syncPaused = true;
-      throw new LoginError("session_expired", "登录状态已失效，请重新登录。");
-    }
-    if (snapshot && snapshot.profile.id !== profile.id) {
-      syncPaused = true;
-      throw new LoginError("session_expired", "学校会话与当前账号不一致，请重新登录。");
-    }
     const prefs = readPrefs();
     const built = await buildSnapshot(client, {
       enrollmentState: prefs.enrollmentState,
@@ -419,6 +544,7 @@ async function performRefresh(
     if (epoch !== accountEpoch) throw new Error("账号已切换，请重新同步");
     writeCachedSnapshot(built);
     snapshot = built;
+    void widget?.refresh();
     const store = workspaceStore();
     const previousIds = new Set(
       store.read(profile.id).changes.map((c) => c.id),
@@ -539,6 +665,14 @@ const handle: typeof ipcMain.handle = (channel, listener) => ipcMain.handle(chan
 });
 
 function registerIpc(): void {
+  handle('exam:sync',async (_e,id:number,action:string)=>{
+    assertAccount(id);
+    if (DEMO) return '演示模式不连接教务系统';
+    if (action!=='status') await checkExams(action==='connect');
+    assertAccount(id);
+    return examRequest ? '正在核对教务考试安排…' : examStatus || '等待同步';
+  });
+  handle('widget:enabled', (_event, value?: boolean) => value === undefined ? widget?.enabled() : widget?.enable(value));
   const assertAccount = (id: number) => {
     if (!Number.isSafeInteger(id) || activeAccount() !== id) throw new Error("账号已切换，请重新打开");
   };
@@ -654,7 +788,9 @@ function registerIpc(): void {
           )
             throw new Error("作业不存在");
         }
-        return { ok: true, data: workspaceStore().mutate(account, command) };
+        const result = workspaceStore().mutate(account, command);
+        void widget?.refresh();
+        return { ok: true, data: result };
       } catch (e) {
         return fail(e);
       }
@@ -669,6 +805,8 @@ function registerIpc(): void {
     )
       throw new Error("同步间隔无效");
     const prefs = { ...readPrefs(), ...preferencePatch(patch) };
+    if(prefs.username!==readPrefs().username || (prefs.rememberPassword && !readPrefs().rememberPassword))
+      throw Error('请在统一认证登录页更改账号或开启记住密码。');
     if (prefs.rememberPassword === false) prefs.encryptedPassword = undefined;
     writePrefs(prefs);
     configureLifecycle();
@@ -740,6 +878,7 @@ function registerIpc(): void {
       },
     ): Promise<IpcResult<{ profile: CanvasProfile }>> => {
       try {
+        const startEpoch=accountEpoch;
         const remembered = readPrefs();
         const password = payload.password || (payload.useRememberedPassword && payload.username === remembered.username ? readPasswordBlob(remembered) : undefined);
         if (!password) throw new Error("请填写密码，或重新启用已保存的密码。");
@@ -753,7 +892,8 @@ function registerIpc(): void {
 
         const client = makeClient(result.jar);
         const profile = await verifySession(client);
-        if (!profile) {
+        if(accountEpoch!==startEpoch) throw Error('账号已切换，请重新登录');
+        if (!profile || !Number.isSafeInteger(profile.id) || (profile.login_id && profile.login_id!==payload.username)) {
           return {
             ok: false,
             error: {
@@ -772,8 +912,8 @@ function registerIpc(): void {
         prefs.username = payload.username;
         prefs.rememberUsername = true;
         if (payload.remember) {
-          prefs.rememberPassword = true;
           const blob = passwordBlob(password);
+          prefs.rememberPassword = !!blob;
           prefs.encryptedPassword = blob;
           if (!blob) credentials().warning = "系统安全存储不可用，密码仅用于本次登录。";
         } else {
@@ -782,11 +922,28 @@ function registerIpc(): void {
         }
         writePrefs(prefs);
 
-        accountEpoch++;
-      reviewAI.reset();
+        resetExams(profile.id);
+        const epoch=++accountEpoch;
+        const blocked='renewalPaused:'+profile.id;
+        if(credentials().get(blocked)) credentials().set(blocked,undefined);
+        const current=()=>epoch===accountEpoch && !quitting;
+        if(!DEMO && profile.login_id===payload.username) {
+          // The password is scoped to this sign-in, even when not remembered.
+          portalLink=linkPortal(result.jar,payload.username,password,current).then(cookies=>{
+            if(!current()) return false;
+            credentials().set('exam:'+profile.id,cookies);
+            return true;
+          }).catch(e=>{
+            if(current() && e instanceof LoginError && !['network','maintenance'].includes(e.kind))
+              credentials().set(blocked,'1');
+            return false;
+          });
+        }
+        reviewAI.reset();
         lectureService?.reset();
         syncPaused = false;
         snapshot = null;
+        void widget?.refresh();
         // A cached account must never be shown while the new account loads.
         if (existsSync(snapshotPath())) atomicJson(snapshotPath(), {});
         return { ok: true, data: { profile } };
@@ -816,18 +973,18 @@ function registerIpc(): void {
           },
         };
       }
-      const prefs = readPrefs();
       const saved = loadSession(sessionPath());
-      if (!saved) {
+      if (!saved && !canRenew()) {
         return { ok: true, data: { loggedIn: false } };
       }
-      const profile = await verifySession(makeClient(saved.jar));
+      let profile: CanvasProfile;
+      try { ({profile}=await canvasSession()); } catch(e) { return fail(e); }
       return {
         ok: true,
         data: {
           loggedIn: profile !== null,
           profile: profile ?? undefined,
-          savedAt: saved.file.savedAt,
+          savedAt: saved?.file.savedAt,
         },
       };
     },
@@ -849,13 +1006,16 @@ function registerIpc(): void {
     try {
       const prefs = readPrefs();
       prefs.encryptedPassword = undefined;
+      prefs.rememberPassword = false;
       writePrefs(prefs);
       credentials().clearSession(sessionPath());
+      resetExams();
       accountEpoch++;
       reviewAI.reset();
       lectureService?.reset();
       syncPaused = true;
       snapshot = null;
+      void widget?.refresh();
       if (existsSync(snapshotPath())) atomicJson(snapshotPath(), {});
       return { ok: true, data: true };
     } catch (err) {
@@ -887,19 +1047,26 @@ function registerIpc(): void {
     if (DEMO) {
       snapshot = buildDemoSnapshot();
       seedDemoWorkspace(snapshot);
+      void widget?.refresh();
       return snapshot;
     }
-    if (!snapshot) snapshot = readCachedSnapshot();
-    return snapshot;
+    if (!snapshot) { snapshot = readCachedSnapshot(); void widget?.refresh(); }
+    if (snapshot && connectOnStart) {
+      connectOnStart=false;
+      void checkExams(true);
+    }
+    return snapshot && examWarning ? {...snapshot,warnings:[...snapshot.warnings,'期末考试：'+examWarning]} : snapshot;
   });
 
   /** Escape hatch used by the error screen: forget cache and session. */
   handle("data:clear", (): IpcResult<true> => {
     try {
+      resetExams();
       accountEpoch++;
       reviewAI.reset();
       lectureService?.reset();
       snapshot = null;
+      void widget?.refresh();
       credentials().clearSession(sessionPath());
       for (const file of [snapshotPath()]) {
         if (existsSync(file)) writeFileSync(file, "{}", "utf8");
@@ -1353,7 +1520,7 @@ function createWindow(): void {
   });
 
   mainWindow.on("close", (e) => {
-    if (!quitting && readPrefs().closeToTray) {
+    if (!quitting && (readPrefs().closeToTray || widget?.enabled())) {
       e.preventDefault();
       mainWindow?.hide();
       if (!trayNotice) {
@@ -1369,6 +1536,7 @@ function createWindow(): void {
   });
   mainWindow.on("closed", () => {
     mainWindow = null;
+    widget?.window()?.destroy();
   });
   mainWindow.on("ready-to-show", () => mainWindow?.show());
   if (DEMO && process.env['ELEARNING_LIFECYCLE_TEST']) {
@@ -1472,10 +1640,27 @@ function createWindow(): void {
   }
 }
 
-app.whenReady().then(() => {
+// Acquire the lock after selecting userData so isolated demo profiles remain independent.
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    // During cold start the normal ready-to-show handler will show the first window.
+    if (!quitting && mainWindow) showWindow();
+  });
+}
+
+if (primaryInstance) app.whenReady().then(() => {
   ensureUserDir();
   powerMonitor.on("resume", () => mainWindow?.webContents.send("app:resume"));
   registerIpc();
+  widget = desktopWidget({
+    current:()=>snapshot, store:workspaceStore, lectures, lifecycle:configureLifecycle,
+    changed:()=>mainWindow?.webContents.send('workspace:updated'),
+    navigate:target=>{showWindow();mainWindow?.webContents.send('workspace:navigate',target);},
+  });
+  powerMonitor.on('resume',()=>void widget?.refresh());
   createWindow();
   app.setAppUserModelId("cn.edu.fudan.elearning.dashboard");
   configureLifecycle();
@@ -1499,8 +1684,8 @@ let syncTimer: ReturnType<typeof setInterval> | undefined;
 let reminderTimer: ReturnType<typeof setInterval> | undefined;
 function showWindow() {
   if (!mainWindow) createWindow();
+  if (mainWindow?.isMinimized()) mainWindow.restore();
   mainWindow?.show();
-  mainWindow?.restore();
   mainWindow?.focus();
 }
 function notify(
@@ -1525,7 +1710,7 @@ function configureLifecycle() {
   if (minutes && !DEMO)
     syncTimer = setInterval(() => {
       if (snapshot)
-        void synchronize(true, false, !syncPaused && !!currentJar()).catch((e) => {
+        void synchronize(true, false, canRenew() || (!syncPaused && !!currentJar())).catch((e) => {
           if (e instanceof LoginError && e.kind === "session_expired")
             syncPaused = true;
           mainWindow?.webContents.send("workspace:navigate", {
@@ -1533,7 +1718,7 @@ function configureLifecycle() {
           });
         });
     }, minutes * 60000);
-  if (prefs.closeToTray && !tray) {
+  if ((prefs.closeToTray || widget?.enabled()) && !tray) {
     const icon = nativeImage.createFromPath(
       app.isPackaged
         ? join(process.resourcesPath, "icon.png")
@@ -1549,17 +1734,21 @@ function configureLifecycle() {
     tray.setToolTip("复旦 eLearning");
     tray.on("double-click", showWindow);
   }
-  if (tray && !prefs.closeToTray) {
+  if (tray && !prefs.closeToTray && !widget?.enabled()) {
     tray.destroy();
     tray = null;
   }
   tray?.setContextMenu(
     Menu.buildFromTemplate([
       { label: "打开", click: showWindow },
+      { label: "桌面学习组件", type:"checkbox", checked:widget?.enabled(), click:item=>{
+        if(!item.checked) showWindow();
+        widget?.enable(item.checked);
+      }},
       {
         label: "立即同步",
         click: () => {
-          void synchronize(true, false, !syncPaused && !!currentJar()).catch((e) => {
+          void synchronize(true, false, canRenew() || (!syncPaused && !!currentJar())).catch((e) => {
             showWindow();
             mainWindow?.webContents.send("workspace:navigate", {
               error: describeCanvasError(e),
@@ -1614,6 +1803,7 @@ function checkReminders(resume: boolean) {
   }
 }
 app.on("before-quit", () => {
+  examRequest?.abort();
   quitting = true;
   lectureService?.dispose();
   if (syncTimer) clearInterval(syncTimer);

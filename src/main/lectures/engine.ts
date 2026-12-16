@@ -57,11 +57,22 @@ export class LectureEngine {
   private demoBodies = new Map<string, LectureBody>();
   private sourceId: string;
   private loaded = new Map<string, { hash: string; courses: string[] }>();
-  constructor(wasmPath: string, sourceId: string, budget = 128 * 1024 * 1024) {
+  constructor(wasmPath: string | Promise<SqlJsStatic>, sourceId: string, budget = 128 * 1024 * 1024) {
     this.budget = budget;
     this.sourceId = sourceId;
-    const bytes = readFileSync(wasmPath);
-    this.sql = initSqlJs({ wasmBinary: Uint8Array.from(bytes).buffer });
+    this.sql = typeof wasmPath === 'string'
+      ? initSqlJs({ wasmBinary: Uint8Array.from(readFileSync(wasmPath)).buffer })
+      : wasmPath;
+  }
+  // Index rows are replaced, never mutated. Do not share open database handles.
+  candidate(empty = false) {
+    const next = new LectureEngine(this.sql, this.sourceId, this.budget);
+    if (!empty) {
+      next.items = new Map(this.items); next.sorted = this.sorted;
+      next.courseRows = new Map(this.courseRows); next.catalog = new Map(this.catalog);
+      next.locations = new Map(this.locations); next.loaded = new Map(this.loaded);
+    }
+    return next;
   }
   private rebuild() { this.sorted = [...this.items.values()].sort((a,b)=>b.date.localeCompare(a.date)||a.lectureId.localeCompare(b.lectureId)); }
   private remember(name: string, db: Database, size: number) {

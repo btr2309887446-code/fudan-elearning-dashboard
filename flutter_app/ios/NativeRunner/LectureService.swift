@@ -121,14 +121,30 @@ actor LectureService {
         guard value.version == 1, try Self.source(repository: value.repository, branch: value.branch).2 == value.sourceID else { throw NativeError.protocolFailure("笔记配置版本不支持，原文件已保留。") }
         saved = value
         if value.configured, let id = value.secretID, let data = LectureKeychain.read(id), let key = try? JSONDecoder().decode(LectureSecret.self, from: data) {
-            do { let cached = try hydrate(value, key: key); secret = key; engine = cached }
+            do {
+                let cached = try hydrate(value, key: key)
+                secret = key; engine = cached.engine; error = cached.warning; healthy = cached.warning == nil
+            }
             catch { self.error = "请重新解锁课堂笔记：\(error.localizedDescription)" }
         }
         return state()
     }
-    private func hydrate(_ value: LectureSaved, key: LectureSecret) throws -> LectureEngine {
+    private func previousEngine(_ value: LectureSaved, key: LectureSecret) throws -> LectureEngine? {
+        guard let previous = value.previousManifest, let hash = previous.indexHash else { return nil }
+        let bytes = try Data(contentsOf: blob(value, hash))
+        guard LectureCrypto.hash(bytes) == hash else { return nil }
+        let index = try LectureManifest.decode(bytes, password: key.password)
+        guard !index.shards.isEmpty, index.shards.count == previous.shards.count else { return nil }
+        let reader = LectureEngine(source: value.sourceID)
+        for shard in index.shards {
+            try check()
+            guard previous.shards[shard.name]?.sha256 == shard.sha256 else { return nil }
+            try reader.loadFile(shard.name, url: blob(value, shard.sha256), password: key.password, hash: shard.sha256)
+        }
+        return reader
+    }
+    private func hydrate(_ value: LectureSaved, key: LectureSecret) throws -> (engine: LectureEngine, warning: String?) {
         guard let indexHash = value.indexHash else { throw NativeError.protocolFailure("暂无本地笔记缓存，请联网同步。") }
-        healthy = false
         var indexError: Error?
         do {
         let indexData = try Data(contentsOf: blob(value, indexHash))
@@ -142,11 +158,13 @@ actor LectureService {
             do { try result.loadFile(shard.name, url: blob(value, shard.sha256), password: key.password, hash: shard.sha256) }
             catch { failures += 1 }
         }
+        if failures > 0, let previous = try? previousEngine(value, key: key) {
+            return (previous, "笔记缓存损坏，正在阅读上一版完整缓存，请重试同步。")
+        }
+        try check()
         if let indexError, failures == value.shards.count { throw indexError }
-        healthy = failures == 0 && indexError == nil
-        if indexError != nil { error = "笔记清单缓存损坏，请同步重试；其余正文仍可阅读。" }
-        if failures > 0 { error = "\(failures) 个缓存分片无法读取，请同步重试。" }
-        return result
+        if failures > 0 { return (result, "\(failures) 个缓存分片无法读取，请同步重试。") }
+        return (result, indexError == nil ? nil : "笔记清单缓存损坏，请同步重试；其余正文仍可阅读。")
     }
     func connect(_ input: LectureCredentials) async throws -> LectureConnection {
         try check(); guard !busy else { throw NativeError.protocolFailure("正在同步笔记，请稍候。") }
@@ -157,17 +175,23 @@ actor LectureService {
         let key = LectureSecret(password: LectureCrypto.derive(student: input.student.trimmingCharacters(in: .whitespacesAndNewlines), password: input.password), token: input.token.trimmingCharacters(in: .whitespacesAndNewlines))
         var value = saved?.sourceID == source.2 ? saved! : LectureSaved(repository: source.0, branch: source.1, sourceID: source.2)
         value.configured = true
-        let candidate = (try? hydrate(value, key: key)) ?? LectureEngine(source: value.sourceID)
+        let cached = try? hydrate(value, key: key)
+        var candidate = cached?.engine.candidate() ?? LectureEngine(source: value.sourceID)
         var warning: String?
-        do { (value, warning) = try await download(value, key: key, into: candidate) }
-        catch { try check(); _ = try hydrate(value, key: key); warning = "已解锁缓存；在线同步失败：\(error.localizedDescription)" }
+        do { (value, warning) = try await download(value, key: key, into: candidate, healthy: cached != nil && cached?.warning == nil) }
+        catch {
+            try check()
+            guard let cached else { throw error }
+            candidate = cached.engine
+            warning = "\(cached.warning ?? "已解锁缓存")；在线同步失败：\(error.localizedDescription)"
+        }
         try check()
         if saved?.sourceID == value.sourceID { value.reads = saved?.reads ?? value.reads }
         let oldSecret = saved?.secretID
         value.secretID = input.remember ? "\(account):\(value.sourceID):\(UUID().uuidString)" : nil
         if let id = value.secretID { try LectureKeychain.write(JSONEncoder().encode(key), id: id) }
         do { try persist(value) } catch { LectureKeychain.remove(value.secretID); throw error }
-        saved = value; secret = key; engine = candidate; error = warning; LectureKeychain.remove(oldSecret)
+        saved = value; secret = key; engine = candidate; error = warning; healthy = warning == nil; LectureKeychain.remove(oldSecret)
         return state()
     }
     func disconnect() throws -> LectureConnection {
@@ -194,7 +218,7 @@ actor LectureService {
         let data = try await bytes(value, key: key, path: path, limit: 16777216)
         guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw NativeError.protocolFailure("GitHub 响应格式无效。") }; return result
     }
-    private func download(_ original: LectureSaved, key: LectureSecret, into candidate: LectureEngine) async throws -> (LectureSaved, String?) {
+    private func download(_ original: LectureSaved, key: LectureSecret, into candidate: LectureEngine, healthy: Bool) async throws -> (LectureSaved, String?) {
         var value = original
         let ref = try await json(value, key: key, path: "git/ref/heads/\(value.branch)")
         guard let object = ref["object"] as? [String: Any], let commitID = object["sha"] as? String, validSHA(commitID) else { throw NativeError.protocolFailure("笔记分支无效。") }
@@ -231,8 +255,8 @@ actor LectureService {
         value.indexHash = LectureCrypto.hash(encrypted)
         let indexLocation = try blob(value, value.indexHash!)
         if value.indexHash != original.indexHash || !healthy || !FileManager.default.fileExists(atPath: indexLocation.path) { try write(encrypted, to: indexLocation) }
-        if original.needsRetry != true, commitID != original.lastCommit || !failures.isEmpty { value.previousHashes = currentHashes; value.previousManifest = LectureSaved.Previous(indexHash: original.indexHash, shards: original.shards, lastCommit: original.lastCommit) }
-        value.lastCommit = commitID; value.needsRetry = !failures.isEmpty; value.lastSynced = Date(); healthy = failures.isEmpty
+        if healthy, original.needsRetry != true, commitID != original.lastCommit || !failures.isEmpty { value.previousHashes = currentHashes; value.previousManifest = LectureSaved.Previous(indexHash: original.indexHash, shards: original.shards, lastCommit: original.lastCommit) }
+        value.lastCommit = commitID; value.needsRetry = !failures.isEmpty; value.lastSynced = Date()
         return (value, failures.isEmpty ? nil : "\(failures.count) 个分片失败，已保留旧内容。\(failures[0])")
     }
     private func collect(_ value: LectureSaved) throws {
@@ -250,11 +274,12 @@ actor LectureService {
         guard let value = saved, value.configured, let key = secret, let engine else { return state() }
         busy = true; defer { busy = false }
         do {
-            var (next, warning) = try await download(value, key: key, into: engine)
+            let candidate = engine.candidate()
+            var (next, warning) = try await download(value, key: key, into: candidate, healthy: healthy)
             if next.lastCommit == value.lastCommit, next.lastSynced == value.lastSynced, warning == nil, healthy { error = nil; return state() }
             // Reading can occur while network requests suspend this actor.
             next.reads = saved?.reads ?? next.reads
-            try persist(next); saved = next; error = warning
+            try persist(next); saved = next; self.engine = candidate; error = warning; healthy = warning == nil
             if warning == nil { try collect(next) }
         }
         catch { try check(); self.error = error.localizedDescription }

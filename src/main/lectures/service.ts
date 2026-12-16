@@ -9,6 +9,7 @@ import type { ResourceResult } from '../../core/workspace.ts';
 import { DEFAULT_LECTURE_REPOSITORY, lectureKey, type LectureBinding, type LectureBody, type LectureConnectInput,
   type LectureConnection, type LectureCourse, type LectureItem, type LecturePage, type LectureRef } from '../../core/lectures.ts';
 import type { LectureIndex } from './engine.ts';
+import { mirrorReader, parseMirror, type Mirror, type Revision } from './mirror.ts';
 
 interface Options {
   root: string; workerPath: string; wasmPath: string;
@@ -20,12 +21,14 @@ interface Options {
   fetch?: typeof fetch;
 }
 interface Stored {
+  serverUrl?: string; mirrorRevision?: Revision;
   version: 1; account: number; configured: boolean; repository: string; branch: string; sourceId: string;
   secret?: string; bindings: LectureBinding[]; generations: Record<string, string>;
   reads: Record<string, string>; shards: Record<string, { hash: string; courseIds: string[] }>;
   indexHash?: string; lastSynced?: string; lastCommit?: string; needsRetry?: boolean; pendingResources?: boolean; previousHashes?: string[]; previousManifest?: { indexHash?: string; shards: Stored["shards"]; lastCommit?: string };
 }
 interface Context {
+  mirror?: Mirror;
   account: number; stored: Stored; worker: Rpc; epoch: number; abort: AbortController;
   password?: string; token?: string; courses: LectureCourse[]; error?: string;
   flight?: Promise<LectureConnection>; demo?: boolean; healthy?: boolean;
@@ -85,11 +88,11 @@ export class LectureService {
     try { writeFileSync(temporary, data, { flush: true }); this.guard(ctx); renameSync(temporary, path); }
     finally { if (existsSync(temporary)) unlinkSync(temporary); }
   }
-  private persist(ctx: Context) {
+  private persist(ctx: Context, stored = ctx.stored) {
     if (ctx.demo) return;
     const path = join(this.accountDir(ctx.account), 'connection.json');
     const registry = this.registry(ctx.account);
-    registry.active = ctx.stored.sourceId; registry.sources[ctx.stored.sourceId] = ctx.stored;
+    registry.active = stored.sourceId; registry.sources[stored.sourceId] = stored;
     this.atomic(ctx, path, JSON.stringify(registry));
   }
   private blank(account: number, repository = DEFAULT_LECTURE_REPOSITORY, branch = 'data'): Stored {
@@ -121,7 +124,7 @@ export class LectureService {
       worker: new Rpc(this.options.workerPath, this.options.wasmPath, stored.sourceId) };
     this.live.add(ctx); return ctx;
   }
-  private close(ctx: Context) { ctx.abort.abort(); ctx.worker.close(); ctx.password = undefined; ctx.token = undefined; this.live.delete(ctx); }
+  private close(ctx: Context) { ctx.abort.abort(); ctx.worker.close(); ctx.password = undefined; ctx.token = undefined; ctx.mirror = undefined; this.live.delete(ctx); }
   private async context(account: number): Promise<Context> {
     if (!this.options.isCurrent(account)) throw new Error('请先登录当前账号');
     const existing = this.contexts.get(account); if (existing) return existing;
@@ -140,9 +143,13 @@ export class LectureService {
           ctx.courses = await ctx.worker.call('courses');
         } else if (stored.configured && stored.secret) {
           try {
-            const secret = JSON.parse(this.options.unprotect(stored.secret)) as { password: string; token?: string };
+            const secret = JSON.parse(this.options.unprotect(stored.secret)) as { password: string; token?: string; mirror?: Mirror };
             if (!/^[a-f0-9]{64}$/.test(secret.password)) throw new Error('解锁信息无效');
-            ctx.password = secret.password; ctx.token = secret.token;
+            if (stored.serverUrl || secret.mirror) {
+              if (!secret.mirror || secret.mirror.origin !== stored.serverUrl) throw Error('请重新配置笔记服务器');
+              ctx.mirror = parseMirror(secret.mirror.origin, JSON.stringify(secret.mirror));
+            } else ctx.token = secret.token;
+            ctx.password = secret.password;
             await this.hydrate(ctx);
           } catch (error) { ctx.error = `需要重新解锁课堂笔记：${message(error)}`; ctx.password = undefined; }
         }
@@ -154,11 +161,31 @@ export class LectureService {
     try { return await promise; } finally { if (this.loading.get(account) === promise) this.loading.delete(account); }
   }
   private public(ctx: Context): LectureConnection {
-    return { configured: ctx.stored.configured, repository: ctx.stored.repository, branch: ctx.stored.branch, sourceId: ctx.stored.sourceId,
+    return { configured: ctx.stored.configured, serverUrl: ctx.stored.serverUrl, repository: ctx.stored.repository, branch: ctx.stored.branch, sourceId: ctx.stored.sourceId,
       locked: !ctx.password, remembered: !!ctx.stored.secret, syncing: !!ctx.flight, lastSynced: ctx.stored.lastSynced,
       error: ctx.error, courses: ctx.courses, bindings: ctx.stored.bindings };
   }
   async state(account: number): Promise<LectureConnection> { return this.public(await this.context(account)); }
+  private async restorePrevious(ctx: Context): Promise<boolean> {
+    const previous = ctx.stored.previousManifest;
+    if (!previous?.indexHash || !ctx.password) return false;
+    await ctx.worker.call('begin', true);
+    try {
+      const bytes = await readFile(this.blob(ctx, previous.indexHash));
+      if (hash(bytes) !== previous.indexHash) return false;
+      const index = await ctx.worker.call<LectureIndex>('index', bytes, ctx.password);
+      if (!index.shards.length || index.shards.length !== Object.keys(previous.shards).length) return false;
+      for (const shard of index.shards) {
+        this.guard(ctx);
+        if (previous.shards[shard.name]?.hash !== shard.sha256) return false;
+        await ctx.worker.call('stageFile', shard.name, this.blob(ctx, shard.sha256), ctx.password, shard.sha256);
+      }
+      this.guard(ctx);
+      await ctx.worker.call('commit');
+      return true;
+    } catch { this.guard(ctx); return false; }
+    finally { await ctx.worker.call('discard'); }
+  }
   private async hydrate(ctx: Context) {
     if (!ctx.password) return;
     let indexError: unknown; ctx.healthy = false;
@@ -173,6 +200,12 @@ export class LectureService {
       try { await ctx.worker.call('loadFile', name, this.blob(ctx, shard.hash), ctx.password, shard.hash); }
       catch { errors.push(name); }
     }
+    if (errors.length && await this.restorePrevious(ctx)) {
+      // Only switch the reader. Keep the newest manifest, reads and change baseline for repair.
+      ctx.courses = await ctx.worker.call('courses'); this.guard(ctx);
+      ctx.error = '笔记缓存损坏，正在阅读上一版完整缓存，请重试同步';
+      return;
+    }
     ctx.courses = await ctx.worker.call('courses'); this.guard(ctx);
     if (indexError && errors.length === Object.keys(ctx.stored.shards).length) throw indexError;
     ctx.healthy = errors.length === 0 && !indexError;
@@ -185,15 +218,18 @@ export class LectureService {
     if (this.connecting.has(account)) throw new Error('正在连接课堂笔记，请稍候');
     this.guard(current);
     if (current.demo) return this.public(current);
+    if (current.flight) throw Error('请等待同步完成后切换笔记来源');
     const source = normalizeSource(input.repository, input.branch);
     if (!input.studentId.trim() || !input.password) throw new Error('请输入生成笔记时使用的学号和 UIS 密码');
     const cached = this.loadStored(account, source.sourceId);
     const stored = cached ?? this.blank(account, source.repository, source.branch);
-    const candidate = this.make(account, { ...stored, configured: true });
+    const mirror = input.serverUrl ? parseMirror(input.serverUrl, input.deviceConfig ?? '') : undefined;
+    const candidate = this.make(account, { ...stored, configured: true, serverUrl: mirror?.origin });
+    candidate.mirror = mirror;
     this.connecting.add(account);
     try {
       candidate.password = await candidate.worker.call('derive', input.studentId.trim(), input.password);
-      candidate.token = input.token?.trim() || undefined;
+      candidate.token = mirror ? undefined : input.token?.trim() || undefined;
       if (candidate.stored.indexHash) {
         try { await this.hydrate(candidate); } catch { this.guard(candidate); /* A new upstream password may replace the old cache key. */ }
       }
@@ -201,12 +237,14 @@ export class LectureService {
       let offline = false;
       try { await this.download(candidate, false); }
       catch (error) {
-        if (!candidate.stored.indexHash) throw error;
+        if (!candidate.stored.indexHash || stored.serverUrl !== mirror?.origin ||
+            (mirror && current.password && current.stored.sourceId === stored.sourceId)) throw error;
         await this.hydrate(candidate);
-        candidate.error = `已解锁本地缓存；在线同步失败：${message(error)}`; offline = true;
+        candidate.error = `${candidate.error ?? '已解锁本地缓存'}；在线同步失败：${message(error)}`; offline = true;
       }
       this.guard(candidate);
-      candidate.stored.secret = input.remember ? this.options.protect(JSON.stringify({ password: candidate.password, token: candidate.token })) : undefined;
+      if (current.stored.sourceId === candidate.stored.sourceId) candidate.stored.reads = current.stored.reads;
+      candidate.stored.secret = input.remember ? this.options.protect(JSON.stringify({ password: candidate.password, token: candidate.token, mirror })) : undefined;
       this.persist(candidate);
       this.close(current);
       this.contexts.set(account, candidate);
@@ -220,8 +258,7 @@ export class LectureService {
     const ctx = await this.context(account);
     if (ctx.demo) return this.public(ctx);
     const next = { ...ctx.stored, configured: false, secret: undefined };
-    this.atomic(ctx, join(this.folder(ctx), 'state.json'), JSON.stringify(next));
-    this.atomic(ctx, join(this.accountDir(account), 'connection.json'), JSON.stringify(next));
+    this.persist(ctx, next);
     this.close(ctx); this.contexts.delete(account); this.options.onUpdated();
     return this.state(account);
   }
@@ -246,26 +283,54 @@ export class LectureService {
     try { return JSON.parse(Buffer.from(await this.bytes(ctx, path, false, 16 * 1024 * 1024)).toString()) as T; }
     catch (error) { if (error instanceof SyntaxError) throw new Error('GitHub 返回的数据格式无效'); throw error; }
   }
-  private async download(ctx: Context, publish: boolean) {
-    const ref = await this.json<{ object: { sha: string } }>(ctx, `git/ref/heads/${encodeURIComponent(ctx.stored.branch)}`);
-    if (!/^[a-f0-9]{40}$/.test(ref.object?.sha)) throw new Error('GitHub 分支格式无效');
-    const old = ctx.stored;
-    const hashes = [old.indexHash, ...Object.values(old.shards).map(s => s.hash)].filter((h): h is string => !!h);
-    if (old.lastCommit === ref.object.sha && ctx.healthy && !old.needsRetry && await cacheExists(hashes.map(h => this.blob(ctx, h)))) {
-      this.guard(ctx); ctx.error = undefined;
-      if (publish && old.pendingResources) await this.publishResources(ctx);
-      return;
-    }
-    const commit = await this.json<{ tree: { sha: string } }>(ctx, `git/commits/${ref.object.sha}`);
+  private async githubFiles(ctx: Context, commitId: string) {
+    const commit = await this.json<{ tree: { sha: string } }>(ctx, `git/commits/${commitId}`);
     if (!/^[a-f0-9]{40}$/.test(commit.tree?.sha)) throw new Error('GitHub 提交格式无效');
     const tree = await this.json<{ truncated?: boolean; tree: { path: string; sha: string; type: string }[] }>(ctx, `git/trees/${commit.tree.sha}?recursive=1`);
     if (tree.truncated || !Array.isArray(tree.tree)) throw new Error('GitHub 文件目录过大或不完整');
     const entries = new Map(tree.tree.filter(e => e.type === 'blob').map(e => [e.path, e.sha]));
     const indexBlob = entries.get('data/icourse-index.enc');
     if (!indexBlob || !/^[a-f0-9]{40}$/.test(indexBlob)) throw new Error('未找到版本 4 的加密笔记索引，请先运行订阅仓库');
-    const encrypted = await this.bytes(ctx, `git/blobs/${indexBlob}`, true, 4 * 1024 * 1024);
+    return { entries, encrypted: await this.bytes(ctx, `git/blobs/${indexBlob}`, true, 4 * 1024 * 1024) };
+  }
+  private async download(ctx: Context, publish: boolean) {
+    const old = ctx.stored;
+    const mirror = ctx.mirror && mirrorReader(ctx.mirror, this.options.fetch ?? fetch, ctx.abort.signal);
+    const release = await mirror?.latest(old.sourceId, old.mirrorRevision);
+    const commitId = release?.revision.commit ?? (await this.json<{ object: { sha: string } }>(ctx,
+      `git/ref/heads/${encodeURIComponent(old.branch)}`)).object?.sha;
+    if (!/^[a-f0-9]{40}$/.test(commitId)) throw new Error('笔记提交格式无效');
+    const hashes = [old.indexHash, ...Object.values(old.shards).map(s => s.hash)].filter((h): h is string => !!h);
+    if (old.lastCommit === commitId && (!release || release.index.hash === old.indexHash) &&
+        ctx.healthy && !old.needsRetry && await cacheExists(hashes.map(h => this.blob(ctx, h)))) {
+      this.guard(ctx); ctx.error = undefined;
+      if (release && !publish) ctx.stored.mirrorRevision = release.revision;
+      if (publish && old.pendingResources) await this.publishResources(ctx);
+      return;
+    }
+    const { entries, encrypted } = mirror && release
+      ? { entries: new Map<string, string>(), encrypted: await mirror.blob(release.index) }
+      : await this.githubFiles(ctx, commitId);
     const index = await ctx.worker.call<LectureIndex>('index', encrypted, ctx.password);
+    release?.check(index);
     this.guard(ctx);
+    await ctx.worker.call('begin');
+    try {
+      await this.stageDownload(ctx, publish, commitId, index, encrypted, hashes, async shard => {
+        if (mirror) return mirror.blob({ hash: shard.sha256, size: shard.size });
+        const sha = entries.get(`data/shards/${shard.name}`);
+        if (!sha || !/^[a-f0-9]{40}$/.test(sha)) throw new Error('提交中缺少分片');
+        return this.bytes(ctx, `git/blobs/${sha}`, true);
+      }, release?.revision);
+    } catch (error) {
+      await ctx.worker.call('discard').catch(() => {});
+      throw error;
+    }
+  }
+  private async stageDownload(ctx: Context, publish: boolean, commitId: string,
+    index: LectureIndex, encrypted: Uint8Array, hashes: string[],
+    fetchShard: (shard: LectureIndex['shards'][number]) => Promise<Uint8Array>, revision?: Revision) {
+    const old = ctx.stored;
     const failures: string[] = [], successCourses = new Set<string>();
     const shards = { ...old.shards };
     for (const shard of index.shards) {
@@ -273,15 +338,13 @@ export class LectureService {
       try {
         const cache = this.blob(ctx, shard.sha256);
         let courses: string[];
-        try { courses = await ctx.worker.call<string[]>('loadFile', shard.name, cache, ctx.password, shard.sha256, ctx.healthy === false); }
+        try { courses = await ctx.worker.call<string[]>('stageFile', shard.name, cache, ctx.password, shard.sha256, ctx.healthy === false); }
         catch {
           this.guard(ctx);
-          const sha = entries.get(`data/shards/${shard.name}`);
-          if (!sha || !/^[a-f0-9]{40}$/.test(sha)) throw new Error('提交中缺少分片');
-          const bytes = await this.bytes(ctx, `git/blobs/${sha}`, true);
+          const bytes = await fetchShard(shard);
           if (bytes.length !== shard.size || hash(bytes) !== shard.sha256) throw new Error('分片大小或校验不符');
           await atomicCache(cache, bytes, () => this.guard(ctx));
-          courses = await ctx.worker.call<string[]>('loadFile', shard.name, cache, ctx.password, shard.sha256, ctx.healthy === false);
+          courses = await ctx.worker.call<string[]>('stageFile', shard.name, cache, ctx.password, shard.sha256, ctx.healthy === false);
         }
         this.guard(ctx); shards[shard.name] = { hash: shard.sha256, courseIds: courses };
         for (const id of courses) successCourses.add(id);
@@ -293,19 +356,23 @@ export class LectureService {
     if (indexHash !== old.indexHash || !ctx.healthy || !await cacheExists([cache])) await atomicCache(cache, encrypted, () => this.guard(ctx));
     this.guard(ctx);
     // Keep the last complete manifest throughout partial retries, then advance the rollback generation.
-    const previousManifest = old.needsRetry ? old.previousManifest : failures.length || old.lastCommit !== ref.object.sha ? { indexHash: old.indexHash, shards: old.shards, lastCommit: old.lastCommit } : old.previousManifest;
-    const previousHashes = old.needsRetry ? old.previousHashes ?? hashes : failures.length || old.lastCommit !== ref.object.sha ? hashes : old.previousHashes;
-    ctx.stored = { ...ctx.stored, shards: failures.length ? shards : Object.fromEntries(Object.entries(shards).filter(([name]) => names.has(name))),
-      indexHash, lastCommit: ref.object.sha, needsRetry: !!failures.length, pendingResources: true, previousHashes, previousManifest, lastSynced: new Date().toISOString() };
+    const rotate = ctx.healthy && !old.needsRetry && (failures.length || old.lastCommit !== commitId);
+    const previousManifest = rotate ? { indexHash: old.indexHash, shards: old.shards, lastCommit: old.lastCommit } : old.previousManifest;
+    const previousHashes = rotate ? hashes : old.previousHashes;
+    const courses = await ctx.worker.call<LectureCourse[]>('stageCourses', failures.length ? undefined : [...names]);
+    this.guard(ctx);
+    const next: Stored = { ...ctx.stored, shards: failures.length ? shards : Object.fromEntries(Object.entries(shards).filter(([name]) => names.has(name))),
+      indexHash, lastCommit: commitId, mirrorRevision: revision ?? old.mirrorRevision,
+      needsRetry: !!failures.length, pendingResources: true, previousHashes, previousManifest, lastSynced: new Date().toISOString() };
+    // Queue commit immediately after the atomic write. Reads queued before it still see the old version.
+    if (publish) this.persist(ctx, next);
+    ctx.stored = next;
+    await ctx.worker.call('commit'); this.guard(ctx);
     ctx.healthy = !failures.length;
-    ctx.courses = await ctx.worker.call('courses'); this.guard(ctx);
+    ctx.courses = courses;
     ctx.error = failures.length ? `${failures.length} 个分片同步失败，已保留旧内容。${failures[0]}` : undefined;
-    if (publish) {
-      try { this.persist(ctx); } catch (error) { ctx.stored = old; ctx.healthy = false; throw error; }
-      await this.publishResources(ctx, successCourses);
-    }
+    if (publish) await this.publishResources(ctx, successCourses);
     if (!failures.length && publish) {
-      await ctx.worker.call('retain', [...names]); this.guard(ctx);
       await collectCache(this.folder(ctx), [indexHash, ...Object.values(ctx.stored.shards).map(s => s.hash), ...(previousHashes ?? [])], () => this.guard(ctx));
     }
   }
@@ -327,7 +394,7 @@ export class LectureService {
   }
   async sync(account: number): Promise<LectureConnection> {
     const ctx = await this.context(account);
-    if (!ctx.stored.configured || ctx.demo) return this.public(ctx);
+    if (!ctx.stored.configured || ctx.demo || this.connecting.has(account)) return this.public(ctx);
     if (!ctx.password) { ctx.error = '课堂笔记已锁定，请在设置中解锁'; return this.public(ctx); }
     if (ctx.flight) return ctx.flight;
     ctx.flight = (async () => {
@@ -340,7 +407,7 @@ export class LectureService {
   }
   async bind(account: number, icourseCourseId: string, canvasCourseId: number | null): Promise<LectureConnection> {
     const ctx = await this.context(account); this.guard(ctx);
-    if (ctx.flight) throw Error('请等待笔记同步完成后调整关联');
+    if (ctx.flight || this.connecting.has(account)) throw Error('请等待笔记同步完成后调整关联');
     const parsed = icourseCourseId.match(/(?:course(?:\/|=)|course_id=)(\d+)/i)?.[1] ?? icourseCourseId.trim();
     if (!ctx.courses.some(c => c.id === parsed)) throw new Error('尚未下载该 iCourse 课程，请先同步或检查课程链接');
     if (canvasCourseId !== null && (!Number.isSafeInteger(canvasCourseId) || canvasCourseId < 0)) throw new Error('目标课程无效');
@@ -350,7 +417,9 @@ export class LectureService {
     ctx.stored = { ...old, pendingResources: true, bindings: old.bindings.filter(b => b.icourseCourseId !== parsed), generations: { ...old.generations, [parsed]: randomUUID() } };
     if (canvasCourseId !== null) ctx.stored.bindings.push({ icourseCourseId: parsed, canvasCourseId });
     try { this.persist(ctx); } catch (error) { ctx.stored = old; throw error; }
-    try { await this.publishResources(ctx); } catch (error) { this.guard(ctx); ctx.error = `课程已关联，变化记录保存失败：${message(error)}`; }
+    if (ctx.healthy !== false) {
+      try { await this.publishResources(ctx); } catch (error) { this.guard(ctx); ctx.error = `课程已关联，变化记录保存失败：${message(error)}`; }
+    }
     this.options.onUpdated(); return this.public(ctx);
   }
   private async available(account: number): Promise<Context> {

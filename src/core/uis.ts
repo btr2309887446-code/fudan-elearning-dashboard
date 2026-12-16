@@ -36,6 +36,8 @@ export const ID_HOST = 'id.fudan.edu.cn';
 export const ID_BASE = `https://${ID_HOST}`;
 
 const LOGIN_ENTRY = `${CANVAS_BASE}/login/cas`;
+export const PORTAL_BASE = 'https://fdjwgl.fudan.edu.cn';
+export type SchoolService = 'canvas' | 'portal';
 const LOCALE = 'zh-CN';
 const LANG = 'zh_CN';
 
@@ -48,6 +50,7 @@ export interface LoginResult {
 
 /** Everything discovered before a password is ever sent. */
 export interface LoginContext {
+  service?: SchoolService;
   jar: CookieJar;
   http: HttpClient;
   spaUrl: string;
@@ -192,14 +195,14 @@ export function classifyAuthResult(code: unknown, message: string | undefined): 
 // ---------------------------------------------------------------------------
 
 /** Steps 1-3: reach the IdP, fetch its public key, learn the auth chain. */
-export async function beginLogin(options: { jar?: CookieJar; timeoutMs?: number } = {}): Promise<LoginContext> {
+export async function beginLogin(options: { jar?: CookieJar; timeoutMs?: number; service?: SchoolService } = {}): Promise<LoginContext> {
   const timeoutMs = options.timeoutMs ?? 20_000;
   const jar = options.jar ?? new CookieJar();
   jar.deleteByName('CASTGC');
   const http = new HttpClient(jar);
 
-  const entry = await http.request(LOGIN_ENTRY, { timeoutMs });
-  if (!entry.url.includes(ID_HOST)) {
+  const entry = await http.request(options.service==='portal' ? PORTAL_BASE+'/student/for-std/exam-arrange' : LOGIN_ENTRY, { timeoutMs });
+  if (new URL(entry.url).origin!==ID_BASE) {
     throw new LoginError(
       'protocol',
       entry.url.includes(CANVAS_HOST)
@@ -262,6 +265,7 @@ export async function beginLogin(options: { jar?: CookieJar; timeoutMs?: number 
   }
 
   return {
+    service: options.service ?? 'canvas',
     jar,
     http,
     spaUrl: entry.url,
@@ -279,7 +283,7 @@ export async function beginLogin(options: { jar?: CookieJar; timeoutMs?: number 
  * Step 4: ask whether a captcha will be demanded.
  * Purely defensive - it never throws, so a failure here cannot block login.
  */
-export async function checkCaptcha(ctx: LoginContext, username: string): Promise<CaptchaState> {
+export async function checkCaptcha(ctx: LoginContext, username: string, strict=false): Promise<CaptchaState> {
   try {
     const res = await ctx.http.postJson(
       `${ID_BASE}/idp/authn/verifyCodeIsNeed`,
@@ -292,6 +296,7 @@ export async function checkCaptcha(ctx: LoginContext, username: string): Promise
       { timeoutMs: 15_000, headers: { Origin: ID_BASE, Referer: ctx.spaUrl } }
     );
     const parsed = JSON.parse(res.body) as { result?: boolean; pic?: string };
+    if(strict && (res.status!==200 || typeof parsed.result!=='boolean')) throw Error();
     const checkTrace = ctx.http.trace.at(-1);
     if (checkTrace?.url.includes('/verifyCodeIsNeed')) {
       checkTrace.captchaCheckVerified = true;
@@ -299,6 +304,7 @@ export async function checkCaptcha(ctx: LoginContext, username: string): Promise
     }
     return { required: parsed.result === true, image: parsed.pic };
   } catch {
+    if(strict) throw new LoginError('network','暂时无法确认验证码状态，未提交密码。');
     return { required: false };
   }
 }
@@ -376,13 +382,16 @@ export async function completeLogin(
   }
 
   const ticketUrl = new URL(target.action);
+  const serviceOrigin = ctx.service==='portal' ? PORTAL_BASE : CANVAS_BASE;
+  if(ticketUrl.origin!==serviceOrigin || ticketUrl.username || ticketUrl.password)
+    throw new LoginError('protocol','统一认证返回的服务地址不匹配。');
   ticketUrl.searchParams.set('ticket', target.ticket);
   const ticketTraceStart = ctx.http.trace.length;
   const final = await ctx.http.request(ticketUrl.toString(), { timeoutMs });
   for (const item of ctx.http.trace.slice(ticketTraceStart)) item.phase = 'ticket';
 
-  if (!final.url.includes(CANVAS_HOST)) {
-    throw new LoginError('protocol', `票据校验后未回到 eLearning（落点：${final.url}）。`);
+  if (new URL(final.url).origin!==serviceOrigin || final.status<200 || final.status>=400) {
+    throw new LoginError('protocol', '未能完成学校服务认证。');
   }
 
   return {

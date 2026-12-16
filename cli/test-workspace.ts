@@ -37,6 +37,17 @@ let data = mutateWorkspace(
   uuid,
 );
 const id = data.series[0].id;
+const dates = ["2024-02-29", "2024-03-31"];
+for (const order of [dates, [...dates].reverse(), [...dates, dates[0]]]) {
+  const result = mutateWorkspace(data, {
+    type: "delete", scope: "future", items: order.map(key => ({ seriesId: id, key })),
+  }, uuid);
+  assert.equal(result.series[0].endDate, "2024-02-28");
+}
+assert.throws(() => mutateWorkspace(data, {
+  type: "delete", scope: "future", items: [...dates, "2024-04-02"].map(key => ({ seriesId: id, key })),
+}, uuid), /期次无效/);
+assert.equal(data.series[0].endDate, null);
 assert.deepEqual(
   occurrences(data.series[0], Date.parse("2024-04-30T12:00:00+08:00")).map(
     (o) => o.key,
@@ -333,3 +344,55 @@ assert.equal(lectureChanges.changes.length, 1);
 assert.throws(() => recordChanges(lectureChanges, lectureResult('source-a:35472:g2', 'full private lecture text'), 'invalid', now, uuid), /只接受摘要指纹/);
 assert.equal(lectureChanges.baselines['1:lecture:source-a:35472:g2'][JSON.stringify(['source-a', '35472', 'lecture-1'])].value, fingerprintB);
 console.log('Lecture task sources, legacy tasks, account persistence, isolated binding baselines and fingerprint-only changes passed.');
+
+import { importFinals } from './import-finals.ts';
+import { desktopData } from '../src/core/widget.ts';
+{
+  const exams = ['示例课 ABC100.01 （闭卷） 期末 2027-01-05 13:00~15:00 示例校区 A101',
+    '其他课 ABC101.01 （其他） 期末 2027-01-05 08:30 示例校区 --'];
+  const term = snap.courses[0].termName!;
+  const batch = importFinals(snap,emptyWorkspace(snap.profile.id),term,exams);
+  assert.equal(importFinals(snap,batch,term,exams).series.length,2);
+  assert.throws(()=>importFinals(snap,batch,term,[exams[0].replace('13:00','14:00')]));
+  const at = (time:string)=>desktopData(snap,batch,Date.parse(time+'+08:00')).exams;
+  assert.equal(at('2027-01-04T23:59')[0].days,1);
+  assert.equal(at('2027-01-05T00:00')[0].location,'示例校区 教室待公布');
+  assert.equal(at('2027-01-05T09:00')[0].time,'13:00');
+  assert.equal(at('2027-01-05T13:01').length,0);
+}
+
+import { syncFinals } from '../src/core/finals.ts';
+{
+  const term = snap.courses[0].termName;
+  const fixture = {...snap,terms:[{...snap.terms[0],name:term,isCurrent:true,startAt:null,endAt:null}]};
+  const row = '测试课 ABC100.01 （闭卷） 期末 2027-01-05 13:00~15:00 示例校区 --';
+  const now = '2026-12-16T11:00:00+08:00';
+  const initial = importFinals(fixture,emptyWorkspace(snap.profile.id),term,[row]);
+  initial.series[0].notes+='\n自备计算器';
+  const base = syncFinals(fixture,initial,[row],now,uuid);
+  assert.equal(base.changes.length,0);
+  const moved = row.replace('--','A101');
+  const rooms = syncFinals(fixture,base,[moved],now,uuid);
+  assert.equal(rooms.changes.length,1);
+  assert.equal(rooms.changes[0].kind,'exam');
+  assert.equal(rooms.changes[0].read,false);
+  assert.match(rooms.changes[0].before!,/待公布/);
+  assert.match(rooms.changes[0].after,/A101/);
+  assert.equal(rooms.changes[0].courseId,0);
+  const later = moved.replace('13:00','13:30');
+  const times = syncFinals(fixture,rooms,[later],now,uuid);
+  assert.equal(times.changes.length,2);
+  assert.equal(times.series.length,1);
+  assert.match(times.series[0].dueAt!,/13:30/);
+  assert.match(times.series[0].notes,/自备计算器/);
+  assert.deepEqual(syncFinals(fixture,times,[later],now,uuid),times);
+  assert.throws(()=>syncFinals(fixture,times,[],now,uuid));
+  assert.throws(()=>syncFinals(fixture,times,[row,'bad'],now,uuid));
+  assert.throws(()=>syncFinals(fixture,{...times,account:-1},[row],now,uuid));
+  assert.equal(syncFinals(fixture,initial,[later],now,uuid).changes.length,1);
+  const extra = later.replace('ABC100','ABC101');
+  const added = syncFinals(fixture,times,[extra],now,uuid);
+  assert.equal(added.series.length,2);
+  assert.equal(added.changes.length,3);
+  console.log('Finals: migration, room, time, retries, partial results and account isolation passed.');
+}

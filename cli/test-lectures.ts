@@ -10,6 +10,7 @@ import { decodeIndex, derivePassword, digest, LectureEngine } from '../src/main/
 import { LectureService, normalizeSource } from '../src/main/lectures/service.ts';
 import { emptyWorkspace, recordChanges } from '../src/core/workspace.ts';
 import { lectureKey } from '../src/core/lectures.ts';
+import { testMirror } from './mirror-contract.ts';
 
 const require = createRequire(import.meta.url);
 const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
@@ -51,7 +52,9 @@ function publish(versions: [string, string | null, Buffer][]) {
   for (const [name, , bytes] of versions) put(`data/shards/${name}`, bytes);
   put('data/icourse-index.enc', encrypt(Buffer.from(JSON.stringify({ version: 4, shards: versions.map(([name, id, bytes]) => ({ name, sha256: digest(bytes), size: bytes.length, ...(id ? { course_ids: [id] } : { bin: 'meta' }) })) }))));
 }
-const transport: typeof fetch = async (input) => {
+let mirrorRoute: typeof fetch | undefined;
+const transport: typeof fetch = async (input, init) => {
+  if (mirrorRoute) return mirrorRoute(input, init);
   const url = String(input); calls.push(url);
   if (pause) { const entered = pause; pause = undefined; entered(); await new Promise<void>(r => { release = r; }); }
   if (networkDown) throw Error('offline');
@@ -96,6 +99,14 @@ try {
   await service.read(1, ref);
   check((await service.list(1, 10)).items.find(i => i.icourseCourseId === '101')?.read, 'read is persisted per content hash');
   const folder = join(root, '1', state.sourceId);
+  const other = await service.connect(1, { ...input, branch: 'other' });
+  await service.disconnect(1);
+  const disconnected = JSON.parse(readFileSync(join(root, '1', 'connection.json'), 'utf8'));
+  check(disconnected.version === 2 && Object.keys(disconnected.sources).length === 2, 'disconnect preserves the registry');
+  check(!disconnected.sources[other.sourceId].secret && !disconnected.sources[other.sourceId].configured, 'only disconnected source forgets its secret');
+  service.reset();
+  state = await service.connect(1, input);
+  check(state.bindings.length === 2 && (await service.detail(1, ref)).read, 'bindings and reads survive a round trip via another source');
   const modified = Object.fromEntries(readdirSync(folder).map(name=>[name, statSync(join(folder,name)).mtimeMs]));
   calls.length = 0;
   await service.sync(1);
@@ -105,6 +116,16 @@ try {
   check(workspace.changes.length === 0, 'repeated sync is quiet');
   const update = shard('101', '更新摘要', 2);
   publish([initial[0], ['shard-hot-0000.db.gz.enc', '101', update], initial[2]]);
+  const originalPersist = (service as any).persist;
+  try {
+    (service as any).persist = () => { throw Error('synthetic disk full'); };
+    check((await service.sync(1)).error?.includes('disk full'), 'manifest write failure reported');
+    check((await service.detail(1, ref)).summary === '初始摘要0' && (await service.list(1, 10)).total === 2, 'failed commit cannot expose staged index or body');
+    check(workspace.changes.length === 0, 'failed commit cannot advance baselines');
+  } finally { (service as any).persist = originalPersist; }
+  service.reset(); networkDown = true;
+  check((await service.detail(1, ref)).summary === '初始摘要0', 'offline restart sees same committed body');
+  networkDown = false;
   failResources = true;
   check(!!(await service.sync(1)).error, 'event persistence failure remains visible');
   failResources = false; calls.length=0;
@@ -148,6 +169,17 @@ try {
   check(!(await service.sync(1)).error && digest(readFileSync(indexPath)) === stored.indexHash, 'same-commit recovery repairs a corrupt manifest');
   service.reset();
   check(!(await service.state(1)).error, 'repaired manifest survives another restart');
+  const currentShard = join(folder, stored.shards['shard-cold-0000.db.gz.enc'].hash + '.enc');
+  const lastCount = workspace.changes.length;
+  service.reset(); networkDown = true; writeFileSync(currentShard, 'synthetic corruption');
+  check((await service.state(1)).error?.includes('上一版') && (await service.detail(1, ref)).summary === '失败更新0', 'offline restart reads last complete generation across a shard rename');
+  check((await service.list(1, 11)).total === 1 && (await service.list(1, 10)).total === 1, 'rollback preserves course associations');
+  networkDown = false;
+  check(!(await service.sync(1)).error && (await service.detail(1, ref)).summary === '更新摘要0', 'same commit repairs broken current generation');
+  check(workspace.changes.length === lastCount && (await service.list(1, 11)).total === 2, 'temporary rollback never rewinds baselines');
+  await testMirror(root, input, service, ref, files, () =>
+    publish([initial[0], ['shard-cold-0000.db.gz.enc', '101', shard('101', '镜像更新')], initial[2]]),
+    route => { mirrorRoute = route; });
   const before = readFileSync(join(root, '1', 'connection.json'), 'utf8');
   const entered = new Promise<void>(r => { pause = r; });
   const flight = service.sync(1);

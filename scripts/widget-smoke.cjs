@@ -1,0 +1,65 @@
+const {app,BrowserWindow}=require('electron');
+const {mkdtempSync,writeFileSync,mkdirSync}=require('node:fs');
+const {join}=require('node:path');
+const assert=require('node:assert/strict');
+const dir=mkdtempSync(join(require('node:os').tmpdir(),'widget-demo-'));
+process.env.ELEARNING_DEMO='1';
+process.env.ELEARNING_DEMO_DIR=dir;
+mkdirSync('artifacts/ui',{recursive:true});
+const today=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+const day=n=>new Date(Date.parse(today)+n*86400000).toISOString().slice(0,10);
+mkdirSync(join(dir,'accounts'));
+const series=['数据结构作业','电动力学习题','实验报告'].map((title,i)=>({id:'sample-'+i,title,courseId:null,notes:'',dueAt:day(i)+'T22:00:00+08:00',repeat:'none',weekdays:[],endDate:null,checklist:[],reminders:[],createdAt:new Date().toISOString(),exceptions:{}}));
+const plans=['量子力学','电动力学'].map((title,i)=>({title,id:'exam'+i,courseId:23110,examDate:day(12+4*i),items:[]}));
+const changes=[{id:'exam-change',batch:'sample',at:new Date().toISOString(),kind:'exam',courseId:0,
+ title:'期末考试 · 示例课',before:'13:00 示例楼 A101',after:'13:30 示例楼 A102',objectId:'sample-exam',read:false}];
+writeFileSync(join(dir,'accounts','workspace-90210.json'),JSON.stringify({version:1,account:90210,series,deadlines:{},ignored:[],baselines:{},delivered:{},changes,review:{version:1,revision:0,plans,slots:[],budget:[60,60,60,60,60,60,60],finishTime:'21:00'}}));
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(test){
+  for(let i=0;i<80;i++){if(await test())return;await wait(150);}
+  throw Error('timeout');
+}
+require('../out/main/index.js');
+app.whenReady().then(async()=>{
+ const main=BrowserWindow.getAllWindows().find(w=>w.isFocusable());
+ const run=(w,code)=>w.webContents.executeJavaScript(code);
+ await until(()=>run(main,'!!document.querySelector(".workspace")'));
+ assert(await run(main,'window.elearning.widget(true)'));
+ const w=BrowserWindow.getAllWindows().find(x=>x!==main);
+ await until(()=>w.isVisible()&&run(w,'!!document.querySelector(".row")'));
+ await wait(700);
+ const query=code=>run(w,code);
+ console.log(await query('document.body.innerText'));
+ assert(!w.isAlwaysOnTop()&&!w.isFocusable());
+ assert.equal(await query('typeof window.elearning'),'undefined');
+ assert.equal(await query('document.querySelectorAll(".exams strong").length'),2);
+ assert.equal(await query('document.querySelectorAll("section:last-of-type .entry").length'),2);
+ w.minimize();
+ await wait(1000);
+ assert(!w.isMinimized() && w.isVisible(),'desktop layer restores minimized widget');
+ writeFileSync('artifacts/ui/desktop-widget.png',(await w.webContents.capturePage()).toPNG());
+ await query('document.querySelector(".circle").click()');
+ await until(()=>query('!!document.querySelector("aside")'));
+ await until(()=>query('!document.body.innerText.includes("数据结构作业")'));
+ await query('document.querySelector("aside button").click()');
+ await until(()=>query('!document.querySelector("aside") && document.body.innerText.includes("数据结构作业")'));
+ await query('document.querySelector(".exam").click()');
+ await until(()=>run(main,'!!document.querySelector(".rv-workspace")'));
+ await query('document.querySelector("section:last-of-type .entry").click()');
+ await until(()=>run(main,'!!document.querySelector(".cc-reading-scroll")'));
+ await query('document.querySelector(".entry").click()');
+ await until(()=>run(main,'!document.querySelector(".cc-reading-scroll") && document.body.innerText.includes("级数")'));
+ await query('document.querySelector(".plus").click()');
+ await until(()=>run(main,'!!document.querySelector("dialog[open]")'));
+ await run(main,'document.querySelector("dialog button").click()');
+ assert.equal(await run(main,'window.elearning.widget(false)'),false);
+ await until(()=>w.isDestroyed());
+ await run(main,'document.querySelector("button[title=变化中心]").click()');
+ await until(()=>run(main,'!!document.querySelector("select[aria-label=变化类型]")'));
+ await run(main,'const filter=document.querySelector("select[aria-label=变化类型]");filter.value="exam";filter.dispatchEvent(new Event("change",{bubbles:true}));');
+ await until(()=>run(main,'!![...document.querySelectorAll(".ws-row-main")].find(b=>b.innerText.includes("期末考试 · 示例课"))'));
+ await run(main,'[...document.querySelectorAll(".ws-row-main")].find(b=>b.innerText.includes("期末考试 · 示例课")).click()');
+ await until(()=>run(main,'document.body.innerText.includes("13:00 示例楼 A101") && document.body.innerText.includes("13:30 示例楼 A102")'));
+ console.log('Desktop widget smoke passed');
+ app.exit(0);
+}).catch(e=>{console.error(e);app.exit(1)});
