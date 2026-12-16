@@ -40,7 +40,7 @@ export interface ChangeRecord {
   read: boolean;
   objectId: string;
 }
-export type ResourceKind = "assignment" | "grade" | "announcement" | "file" | "lecture";
+export type ResourceKind = "assignment" | "grade" | "announcement" | "file" | "lecture" | "exam";
 export interface ResourceResult {
   courseId: number;
   kind: ResourceKind;
@@ -309,15 +309,20 @@ export function mutateWorkspace(
       state(s.id, command.key).checked = command.checked;
       break;
     }
-    case "delete":
+    case "delete": {
+      // Validate every occurrence against the uncut series, independent of selection order.
+      const cutoffs = new Map<Series, string>();
       for (const i of command.items) {
         const s = series(i.seriesId);
-        state(s.id, i.key);
-        if (command.scope === "future" && s.repeat !== "none")
-          s.endDate = previousDay(i.key);
-        else state(s.id, i.key).deleted = true;
+        const occurrence = state(s.id, i.key);
+        if (command.scope === "future" && s.repeat !== "none") {
+          const first = cutoffs.get(s);
+          if (!first || i.key < first) cutoffs.set(s, i.key);
+        } else occurrence.deleted = true;
       }
+      for (const [s, key] of cutoffs) s.endDate = previousDay(key);
       break;
+    }
     case "deadline":
       if (command.value) {
         if (!Number.isFinite(Date.parse(command.value)))
@@ -397,7 +402,7 @@ export function recordChanges(
     if (r.status !== "success" || !r.items) continue;
     // Keep Canvas keys unchanged for pre-integration caches. Lecture namespaces
     // include a binding generation, so reassigning a source never replays history.
-    const key = `${r.courseId}:${r.kind}${r.kind === "lecture" && r.baselineKey ? `:${r.baselineKey}` : ""}`,
+    const key = `${r.courseId}:${r.kind}${(r.kind === "lecture" || r.kind === "exam") && r.baselineKey ? `:${r.baselineKey}` : ""}`,
       previous = data.baselines[key];
     const next = { ...previous };
     for (const item of r.items) {

@@ -1,15 +1,19 @@
 import { useEffect, useState, useRef } from "react";
 import type { Prefs } from "../../preload/index.d";
 export function Settings({
+  account,
   prefs,
   save,
   onLogout,
+  onSignIn,
   saving,
 }: {
+  account: number;
   prefs: Prefs;
   saving: boolean;
   save: (p: Partial<Prefs>) => Promise<void>;
   onLogout: () => Promise<void>;
+  onSignIn: () => void;
 }) {
   const [llm, setLlm] = useState<{
       enabled: boolean;
@@ -21,6 +25,19 @@ export function Settings({
     [message, setMessage] = useState(""),
     [root, setRoot] = useState("");
   const [pending, setPending] = useState("");
+  const [widget, setWidget] = useState(false);
+  const [exam, setExam] = useState('');
+  useEffect(()=>{
+    let active = true;
+    const update = () => void window.elearning.exams(account,'status').then(v=>{if(active)setExam(v)}).catch(()=>{});
+    update();
+    const timer = setInterval(update,5000);
+    return ()=>{active=false;clearInterval(timer)};
+  },[account]);
+  useEffect(() => {
+    void window.elearning.widget().then(setWidget).catch(() => setMessage("桌面组件设置读取失败"));
+    return window.elearning.onWidgetVisibility(setWidget);
+  }, []);
   const actionLock = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -40,6 +57,10 @@ export function Settings({
       {prefs.storageWarning && <p role="alert">{prefs.storageWarning}</p>}
       <fieldset disabled={saving}>
       <h2>外观</h2>
+      <label><input type="checkbox" checked={widget} disabled={!!pending}
+        onChange={() => void run("桌面组件", async () => setWidget(await window.elearning.widget(!widget)))} />
+        显示桌面学习组件</label>
+      <small>右键组件调整大小、透明度或锁定位置。开启后关闭主窗口会保留托盘运行。</small>
       <label>
         主题
         <select
@@ -61,6 +82,11 @@ export function Settings({
         </select>
       </label>
       <h2>同步与后台运行</h2>
+      <h3>教务系统 · 期末考试</h3>
+      <p role="status">{exam}</p>
+      <button disabled={!!pending} onClick={()=>void run('教务连接',async()=>setExam(await window.elearning.exams(account,'connect')))}>{pending==='教务连接'?'正在连接…':'单独验证教务系统'}</button>
+      <button disabled={!!pending} onClick={()=>void run('考试同步',async()=>setExam(await window.elearning.exams(account,'check')))}>{pending==='考试同步'?'正在核对…':'立即核对'}</button>
+      <p>跟随下方同步间隔。时间或考场有变时自动更新日程，并在变化中心显示前后对比。</p>
       <label>
         运行期间自动同步
         <select
@@ -170,7 +196,10 @@ export function Settings({
       <p role="status">{pending || message}</p>
       <h2>账号</h2>
       <p>个人任务、手动截止时间与已读记录仅保存在当前设备，按学校账号隔离。</p>
-      <button disabled={!!pending || saving} onClick={() => void run("正在退出…", onLogout)}>退出账号 / 重新登录</button>
+      <p>{prefs.rememberPassword ? '已开启自动重新登录。' : '未记住密码。重新登录时勾选「记住密码」，可自动恢复两个系统的会话。'}</p>
+      <button disabled={!!pending || saving} onClick={onSignIn}>重新登录两个系统</button>
+      {prefs.rememberPassword && <button disabled={!!pending || saving} onClick={()=>void save({rememberPassword:false})}>忘记密码并关闭自动登录</button>}
+      <button disabled={!!pending || saving} onClick={() => void run("正在退出…", onLogout)}>退出账号</button>
     </div>
   );
 }

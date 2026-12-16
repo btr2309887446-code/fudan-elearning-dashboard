@@ -15,6 +15,7 @@ export interface LectureBinding {
   canvasCourseId: number;
 }
 export interface LectureConnection {
+  serverUrl?: string;
   configured: boolean;
   repository: string;
   branch: string;
@@ -28,6 +29,8 @@ export interface LectureConnection {
   bindings: LectureBinding[];
 }
 export interface LectureConnectInput {
+  serverUrl?: string;
+  deviceConfig?: string;
   repository: string;
   branch: string;
   studentId: string;

@@ -8,6 +8,14 @@ export function validateIpc(channel: string, args: unknown[]): void {
   if (args.length > 5 || JSON.stringify(args).length > 2 * 1024 * 1024) reject();
   if (noArgs.has(channel)) { if (args.length) reject(); return; }
   const [a,b,c,d] = args;
+  if (channel==='exam:sync') {
+    if (!id(a) || args.length!==2 || typeof b!=='string' || !['status','check','connect'].includes(b)) reject();
+    return;
+  }
+  if (channel === 'widget:enabled') {
+    if (args.length !== 1 || !optional(a, v => typeof v === 'boolean')) reject();
+    return;
+  }
   if (channel.startsWith('review:')) {
     if (!id(a)) reject();
     if (channel === 'review:preview' && (!str(b,10) || args.length !== 2)) reject();
@@ -21,7 +29,9 @@ export function validateIpc(channel: string, args: unknown[]): void {
     if (!id(a)) reject();
     if (channel === 'workspace:mutate' && (!object(b) || !str(b.type, 80))) reject();
     if (channel === 'lectures:connect') {
-      if (!object(b) || !['repository','branch','studentId','password'].every(k => str(b[k], 4096)) || !optional(b.token,v=>str(v,4096)) || !optional(b.remember,v=>typeof v==='boolean')) reject();
+      if (!object(b) || !['repository','branch','studentId','password'].every(k => str(b[k], 4096)) ||
+          !['token','serverUrl','deviceConfig'].every(k => optional(b[k],v=>str(v,4096))) ||
+          !optional(b.remember,v=>typeof v==='boolean') || (b.serverUrl && b.token) || (!b.serverUrl && b.deviceConfig)) reject();
     }
     if (['lectures:detail','lectures:read'].includes(channel) && (!object(b) || !['sourceId','icourseCourseId','lectureId'].every(k=>str(b[k],500)))) reject();
     if (channel === 'lectures:bind' && (!str(b,2000) || (c !== null && !id(c)))) reject();

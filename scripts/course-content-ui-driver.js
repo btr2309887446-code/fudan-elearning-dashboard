@@ -90,7 +90,16 @@
   if (SMOKE_VIEW === 'settings') {
     document.querySelector('.ws-nav [title="设置"]').click();
     await until(() => document.querySelector('.cc-binding-row'), 'Connection settings and mappings');
-    assert(document.querySelector('.cc-check input').checked === false, 'Remembering secrets is opt in');
+    const checks = [...document.querySelectorAll('.cc-settings .cc-check input')];
+    assert(checks.length === 2 && checks.every(input => !input.checked), 'Mirror and remembering secrets are opt in');
+    checks[0].click();
+    await until(() => document.querySelector('.cc-settings input[type="url"]'), 'Mirror address field');
+    const config = document.querySelector('.cc-settings input[placeholder*="windows.json"]');
+    assert(config?.type === 'password' && !document.querySelector('.cc-private-config'), 'Mirror hides the GitHub credential field');
+    await setValue(config, 'synthetic-device-config');
+    checks[0].click();
+    await until(() => document.querySelector('.cc-private-config'), 'Switch back to GitHub');
+    assert(document.querySelector('.cc-private-config input').value === '', 'Device token never copied to GitHub');
     const first = document.querySelector('.cc-binding-row');
     await setValue(first.querySelector('select'), '');
     const unbind = [...first.querySelectorAll('button')].find(b => b.textContent === '解除关联'); unbind.click();

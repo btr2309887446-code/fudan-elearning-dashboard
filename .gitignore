@@ -1,4 +1,5 @@
 node_modules/
+build/widget-layer.exe
 out/
 release/
 dist/
@@ -6,6 +7,11 @@ dist/
 
 # 本地诊断、下载的 CI 产物和 Python 缓存。
 /artifacts/
+# Per-device credentials and local server configuration
+/server/**/publisher.json
+/server/**/windows.json
+/server/**/phone.json
+/server/**/server.json
 __pycache__/
 *.py[cod]
 recon/out*.html

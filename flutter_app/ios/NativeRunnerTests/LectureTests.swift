@@ -36,6 +36,10 @@ final class LectureTests: XCTestCase {
         XCTAssertEqual(engine.courses.first?.terms, ["2026秋"])
         let reference = LectureReference(sourceID: "source", courseID: "101", lectureID: "lecture-0")
         let body = try engine.body(reference)
+        let staged = engine.candidate()
+        staged.retain([])
+        XCTAssertTrue(staged.items.isEmpty)
+        XCTAssertEqual(try engine.body(reference).summary, body.summary)
         XCTAssertTrue(body.summary.contains("$$x^2$$")); XCTAssertEqual(body.transcript, "虚构转写")
         XCTAssertTrue(body.pages.first?.contains("虚构 PPT") == true)
         var corrupt = f.shard; corrupt[30] ^= 1
@@ -144,6 +148,24 @@ final class LectureTests: XCTestCase {
         XCTAssertEqual(LectureCrypto.hash(try Data(contentsOf: indexFile)), LectureCrypto.hash(f.index))
         await damaged.cancel()
         let connection = root.appendingPathComponent("1/connection.json")
+        // Simulate a missing current blob and a complete same-source previous generation.
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: connection)) as? [String: Any])
+        var shards = try XCTUnwrap(record["shards"] as? [String: [String: Any]])
+        record["previousManifest"] = ["indexHash": LectureCrypto.hash(f.index), "shards": shards] as [String: Any]
+        shards["shard-hot-0000.db.gz.enc"]?["sha256"] = String(repeating: "0", count: 64)
+        record["shards"] = shards
+        try JSONSerialization.data(withJSONObject: record).write(to: connection, options: .atomic)
+        LectureFixtureProtocol.offline = true
+        let rollback = LectureService(account: 1, root: root, configuration: config)
+        _ = try await rollback.restore()
+        let fallback = try await rollback.connect(input)
+        XCTAssertTrue(fallback.error?.contains("上一版") == true)
+        let previous = try await rollback.body(body.item.reference, course: 4)
+        XCTAssertEqual(previous.summary, body.summary); XCTAssertTrue(previous.item.read)
+        LectureFixtureProtocol.offline = false
+        let healed = try await rollback.sync()
+        XCTAssertNil(healed.error)
+        await rollback.cancel()
         try FileManager.default.removeItem(at: connection); try FileManager.default.createDirectory(at: connection, withIntermediateDirectories: true)
         do { _ = try await reopened.bind("101", to: 8); XCTFail("failed writes must reject") } catch { }
         let unchanged = await reopened.state(); XCTAssertEqual(unchanged.bindings["101"], 4)

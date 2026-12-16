@@ -8,6 +8,13 @@ import type { LectureConnectInput, LectureRef } from '../core/lectures';
 import { contextBridge, ipcRenderer } from 'electron';
 
 const api = {
+  onWidgetVisibility: (cb: (enabled:boolean)=>void) => {
+    const listener=(_event:unknown, enabled:boolean)=>cb(enabled);
+    ipcRenderer.on('widget:visibility',listener);
+    return ()=>ipcRenderer.removeListener('widget:visibility',listener);
+  },
+  widget: (enabled?: boolean) => ipcRenderer.invoke('widget:enabled', enabled),
+  exams: (account:number, action:string) => ipcRenderer.invoke('exam:sync',account,action),
   review: {
     preview: (account: number, start: string) => ipcRenderer.invoke('review:preview', account, start),
     prepare: (account: number, courseId: number, refs: LectureRef[]) => ipcRenderer.invoke('review:prepare', account, courseId, refs),

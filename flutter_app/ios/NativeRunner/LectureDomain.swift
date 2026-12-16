@@ -158,6 +158,13 @@ final class LectureEngine {
     var loadedNames: Set<String> { Set(hashes.keys) }
     let source: String
     init(source: String, budget: Int = 64 * 1024 * 1024) { self.source = source; self.budget = budget }
+    // Copy-on-write metadata only. Do not duplicate the resident SQLite cache.
+    func candidate() -> LectureEngine {
+        let next = LectureEngine(source: source, budget: budget)
+        next.hashes = hashes; next.courseShards = courseShards; next.entries = entries
+        next.locations = locations; next.lookup = lookup; next.items = items
+        return next
+    }
     private func rebuild() {
         lookup = [:]
         for name in entries.keys.sorted() { for item in entries[name]! { lookup[item.id] = item } }

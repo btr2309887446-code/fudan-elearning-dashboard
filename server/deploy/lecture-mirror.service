@@ -1,0 +1,24 @@
+[Unit]
+Description=Encrypted iCourse lecture mirror
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=lecture-mirror
+StateDirectoryMode=0700
+WorkingDirectory=/opt/lecture-mirror
+LoadCredential=server.json:/etc/lecture-mirror/server.json
+ExecStart=/usr/bin/node /opt/lecture-mirror/server.ts ${CREDENTIALS_DIRECTORY}/server.json /var/lib/lecture-mirror
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+Environment=PORT=8787
+
+[Install]
+WantedBy=multi-user.target

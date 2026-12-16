@@ -362,6 +362,9 @@ export function LectureSettings({ account, courses }: { account: number; courses
   const { state, setState, error: stateError, reload } = useConnection(account);
   const [repository, setRepository] = useState(DEFAULT_LECTURE_REPOSITORY);
   const [branch, setBranch] = useState("data");
+  const [useServer, setUseServer] = useState(false);
+  const [serverUrl, setServerUrl] = useState("");
+  const [deviceConfig, setDeviceConfig] = useState("");
   const [studentId, setStudentId] = useState("");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState("");
@@ -378,19 +381,23 @@ export function LectureSettings({ account, courses }: { account: number; courses
   const busyRef = useRef(false);
   useEffect(() => {
     epoch.current += 1; initialized.current = false; busyRef.current = false;
+    setDeviceConfig(""); setUseServer(false); setServerUrl("");
     setStudentId(""); setPassword(""); setToken(""); setRemember(false); setError(""); setSuccess(""); setBusy(""); setBindingChoices({}); setConfirmDisconnect(false);
     return () => { epoch.current += 1; };
   }, [account]);
   useEffect(() => {
-    if (state && !initialized.current) { setRepository(state.repository || DEFAULT_LECTURE_REPOSITORY); setBranch(state.branch || "data"); initialized.current = true; }
-  }, [state]);
+    if (state && !initialized.current) {
+      setRepository(state.repository || DEFAULT_LECTURE_REPOSITORY); setBranch(state.branch || "data");
+      setServerUrl(state.serverUrl ?? ""); setUseServer(!!state.serverUrl); initialized.current = true;
+    }
+  }, [state, account]);
   async function act(name: string, operation: () => Promise<Awaited<ReturnType<typeof window.elearning.lectures.state>>>, done: string) {
     if (busyRef.current) return;
     const current = epoch.current; busyRef.current = true; setBusy(name); setError(""); setSuccess("");
     try {
       const result = await operation();
       if (current !== epoch.current) return;
-      if (result.ok) { setState(result.data); if (!result.data.error) setSuccess(done); if (name === "connect") { setPassword(""); setToken(""); } if (name === "disconnect") setConfirmDisconnect(false); }
+      if (result.ok) { setState(result.data); if (!result.data.error) setSuccess(done); if (name === "connect") { setPassword(""); setToken(""); setDeviceConfig(""); } if (name === "disconnect") setConfirmDisconnect(false); }
       else setError(result.error.message);
     } catch (error) { if (current === epoch.current) setError(messageOf(error)); }
     finally { if (current === epoch.current) { busyRef.current = false; setBusy(""); } }
@@ -402,15 +409,26 @@ export function LectureSettings({ account, courses }: { account: number; courses
   return <section className="cc-settings" data-testid="lecture-settings">
     <h2>课堂笔记</h2><p className="cc-muted">把 iCourse 订阅仓库生成的摘要、转写和 PPT 文字带到对应课程中。邮件仍照常发送。</p>
     {state && <div className="cc-connection-status"><strong>{state.configured ? state.locked ? "连接待解锁" : "已连接" : "尚未连接"}</strong><span>{state.syncing ? "同步中…" : state.lastSynced ? `上次同步 ${dateLabel(state.lastSynced)}` : "连接后开始同步"}</span>{state.remembered && <small>本机已记住解锁信息</small>}</div>}
+    {state?.configured && <small className="cc-muted">当前下载线路：{state.serverUrl ?? "GitHub 直连"}</small>}
     {stateError && <ContentMessage tone="error" retry={reload}>{stateError}</ContentMessage>}
     {state?.error && <ContentMessage tone="error">{state.error}</ContentMessage>}
-    <form onSubmit={event => { event.preventDefault(); void act("connect", () => window.elearning.lectures.connect(account, { repository: repository.trim(), branch: branch.trim(), studentId: studentId.trim(), password, token: token.trim() || undefined, remember }), "课堂笔记已连接，可以继续关联课程。"); }}>
+    <form onSubmit={event => { event.preventDefault(); void act("connect", () => window.elearning.lectures.connect(account, {
+      repository: repository.trim(), branch: branch.trim(), studentId: studentId.trim(), password, remember,
+      ...(useServer ? { serverUrl: serverUrl.trim(), deviceConfig: deviceConfig.trim() } : { token: token.trim() || undefined }),
+    }), "课堂笔记已连接，可以继续关联课程。"); }}>
       <fieldset disabled={!!busy}><legend className="cc-sr-only">连接与解锁</legend>
         <label>GitHub 仓库<input required value={repository} onChange={event => setRepository(event.target.value)} placeholder="用户名/仓库名" autoComplete="off" /><small>可以输入仓库网址或“用户名/仓库名”。</small></label>
         <label>数据分支<input required value={branch} onChange={event => setBranch(event.target.value)} autoComplete="off" /></label>
         <div className="cc-form-pair"><label>生成笔记时的学号<input required value={studentId} onChange={event => setStudentId(event.target.value)} inputMode="numeric" autoComplete="off" /></label><label>生成笔记时的 UIS 密码<input required type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="off" /></label></div>
         <small className="cc-muted">密码只用于在本机解锁笔记。如果修改过 UIS 密码，请使用生成这份笔记时的密码。</small>
-        <details className="cc-private-config"><summary>私有仓库访问</summary><label>GitHub 访问令牌<input type="password" value={token} onChange={event => setToken(event.target.value)} autoComplete="off" /><small>仅私有仓库需要，授予此仓库的内容读取权限即可。</small></label></details>
+        <label className="cc-check"><input type="checkbox" checked={useServer} onChange={event => {
+          setUseServer(event.target.checked); setToken(""); setDeviceConfig("");
+        }} />通过个人服务器下载加密笔记</label>
+        {useServer ? <>
+          <label>服务器地址<input type="url" required value={serverUrl} placeholder="https://notes.example.com" onChange={event => setServerUrl(event.target.value)} /></label>
+          <label>设备只读配置<input type="password" required value={deviceConfig} autoComplete="off" onChange={event => setDeviceConfig(event.target.value)} placeholder="粘贴 windows.json 的内容" />
+            <small>保留原仓库和分支即可沿用课程关联。不要粘贴发布密钥。取消勾选并保存可切回 GitHub。</small></label>
+        </> : <details className="cc-private-config"><summary>私有仓库访问</summary><label>GitHub 访问令牌<input type="password" value={token} onChange={event => setToken(event.target.value)} autoComplete="off" /><small>仅私有仓库需要，授予此仓库的内容读取权限即可。</small></label></details>}
         <label className="cc-check"><input type="checkbox" checked={remember} onChange={event => setRemember(event.target.checked)} />在本机记住解锁信息</label>
         <small className="cc-muted">默认仅本次解锁；记住后由 Windows 安全存储保护。</small>
         <div className="cc-settings-actions"><button type="submit" className="primary" aria-busy={busy === "connect"}>{busy === "connect" ? "正在连接…" : state?.configured ? "解锁并保存连接" : "连接课堂笔记"}</button>{state?.configured && <button type="button" disabled={state.locked || state.syncing} onClick={() => void act("sync", () => window.elearning.lectures.sync(account), "课堂笔记同步已完成。")}>{busy === "sync" || state.syncing ? "同步中…" : "立即同步"}</button>}{state?.configured && <button type="button" onClick={() => setConfirmDisconnect(true)}>断开连接</button>}</div>

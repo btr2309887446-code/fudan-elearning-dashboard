@@ -32,5 +32,7 @@ nsis:
   deleteAppDataOnUninstall: false
 
 extraResources:
+  - from: build/widget-layer.exe
+    to: widget-layer.exe
   - from: build/icon.png
     to: icon.png

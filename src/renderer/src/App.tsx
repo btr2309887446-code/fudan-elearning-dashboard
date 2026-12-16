@@ -47,6 +47,7 @@ const kinds = {
   announcement: "公告",
   file: "文件",
   lecture: "课堂笔记",
+  exam: "期末考试",
 };
 const courseTabs = [["overview", "概览"], ["lectures", "课堂笔记"], ["review", "复习"], ["assignments", "作业"], ["grades", "成绩"], ["files", "文件"]];
 export default function App() {
@@ -181,6 +182,7 @@ export default function App() {
         const a = await window.elearning.auth.status();
         if (a.ok && a.data.loggedIn) await refresh(false);
         else if (!s) setLogin(true);
+        else if (!a.ok) setError(a.error.message);
       } catch (e) {
         setError(String(e));
         setLogin(true);
@@ -200,6 +202,12 @@ export default function App() {
     const c = window.elearning.workspace.onNavigate((t) => {
       if (t.error) setError(t.error);
       if (t.page) {
+        if (t.widget) {
+          if (String(account.current) !== t.widget) return;
+          setReader(null); setCalendar(false); setChecked(new Set());
+          setReviewTarget(t.plan ? { courseId: Number(t.courseId), planId: t.plan } : null);
+          if (t.create) setEditor(current => current ?? {});
+        }
         setPage(t.page as Page);
         setSelected(t.task ?? "");
         setBatch(t.batch ?? "");
@@ -440,7 +448,7 @@ export default function App() {
     () =>
       data?.changes.filter(
         (c) =>
-          courseIds.has(c.courseId) &&
+          (courseIds.has(c.courseId) || (c.kind === "exam" && c.courseId === 0)) &&
           (!unread || !c.read) &&
           (kind === "all" || kind === c.kind) &&
           (course === "all" || String(c.courseId) === course) &&
@@ -526,6 +534,7 @@ export default function App() {
   if (login)
     return (
       <LoginView
+        onCancel={snapshot ? ()=>setLogin(false) : undefined}
         theme={theme}
         notice={error}
         onToggleTheme={() =>
@@ -535,6 +544,10 @@ export default function App() {
           })
         }
         onSuccess={() => {
+          account.current=null;
+          setTerm("all"); setCourse("all"); setEditor(null); setDeleting(null);
+          go("today");
+          void window.elearning.prefs.get().then(setPrefs);
           setLogin(false);
           setSnapshot(null);
           setData(null);
@@ -669,9 +682,11 @@ export default function App() {
           <div className="ws-settings-scroll">
           <LectureSettings account={snapshot.profile.id} courses={snapshot.courses} />
           <Settings
+            account={snapshot.profile.id}
             prefs={prefs}
             saving={prefsSaving}
             save={savePrefs}
+            onSignIn={()=>{if(syncLock.current)setError('同步进行中，请完成后重新登录。');else setLogin(true)}}
             onLogout={async () => {
               const r = await window.elearning.auth.logout();
               if (r.ok) {

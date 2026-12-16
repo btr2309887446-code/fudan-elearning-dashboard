@@ -42,6 +42,9 @@ export interface Prefs {
 export type { CanvasFile, DownloadProgress, FileNode };
 
 export interface ElearningApi {
+  onWidgetVisibility(cb:(enabled:boolean)=>void):()=>void;
+  widget(enabled?: boolean): Promise<boolean>;
+  exams(account:number,action:'status'|'check'|'connect'): Promise<string>;
   review: {
     preview(account: number, start: string): Promise<IpcResult<SchedulePreview>>;
     prepare(account: number, courseId: number, refs: LectureRef[]): Promise<IpcResult<ReviewGeneration>>;
