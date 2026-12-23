@@ -1,0 +1,39 @@
+appId: cn.edu.fudan.elearning.local
+productName: Fudan-eLearning-Local
+publish: null
+copyright: Copyright © 2026
+
+directories:
+  output: release
+  buildResources: build
+
+# Use the Electron already present in node_modules instead of re-downloading a
+# ~100 MB zip from GitHub on every build.
+electronDist: node_modules/electron/dist
+
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: Fudan-eLearning-Local-${version}-setup.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 复旦 eLearning 本地版
+  deleteAppDataOnUninstall: false
+
+extraResources:
+  - from: build/widget-layer.exe
+    to: widget-layer.exe
+  - from: build/icon.png
+    to: icon.png

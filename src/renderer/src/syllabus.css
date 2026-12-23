@@ -1,0 +1,54 @@
+.workspace .sy-launch,.workspace .sy-shortcut{color:var(--ws-accent);border:0;background:var(--ws-selected);border-radius:9px;margin:8px 12px;padding:8px 13px;font-weight:500}
+.workspace .sy-shortcut{background:transparent;margin:0 0 10px;padding:4px 0;font-size:13px}
+.sy-home{display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap;margin-bottom:9px}
+.sy-home .study-status{margin:0;padding:4px 0}
+.sy-card{padding:14px;background:color-mix(in srgb,var(--ws-selected) 40%,var(--ws-surface));border-radius:12px;box-shadow:0 2px 9px #0c35640b}
+.sy-card .cc-section-heading h3{margin:0}
+.sy-card .sy-weights{margin:10px 0}
+.ws-dialog:has(.sy-dialog){width:min(900px,94vw);padding:21px 24px;border:1px solid var(--ws-border);border-radius:18px;overflow:hidden;box-shadow:0 18px 70px #0919343b}
+.ws-dialog[open]:has(.sy-dialog){display:flex;flex-direction:column}
+.ws-dialog:has(.sy-dialog)>header{position:static;flex-shrink:0;margin:0 0 10px;padding:0 0 12px}
+.sy-dialog{display:flex;flex-direction:column;min-height:0}
+.sy-tools,.sy-select{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.sy-tools{flex-shrink:0;padding-bottom:12px;border-bottom:1px solid var(--ws-border)}
+.sy-tools input[type=search]{width:min(310px,100%);border-radius:9px}
+.sy-scroll{min-height:0;max-height:calc(88vh - 170px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-right:5px}
+.sy-meta,.sy-name small,.sy-select{font-size:12px;color:var(--ws-muted)}
+.sy-caption,.sy-select{padding:12px 2px}
+.sy-dialog a{color:var(--ws-accent);text-decoration:none}
+.sy-dialog a:hover{text-decoration:underline}
+.workspace button.sy-row{display:grid;grid-template-columns: minmax(150px,1.15fr) 2fr 64px;align-items:center;text-align:left;gap:18px;padding:13px 10px;width:100%;border:0;border-radius:0;border-top:1px solid color-mix(in srgb,var(--ws-border) 60%,transparent);background:transparent;white-space:normal}
+.workspace button.sy-row:hover{background:var(--ws-selected);border-radius:8px}
+.sy-name small{display:block;margin-top:3px}
+.sy-row>span:last-child{font-size:13px;text-align:right;color:var(--ws-muted)}
+.sy-weights>div:first-child{display:flex;flex-wrap:wrap;gap:4px 13px;color:var(--ws-muted);font-size:12px}
+.sy-weights strong{color:var(--ws-text);font-weight:600;font-variant-numeric:tabular-nums}
+.sy-bar{display:flex;gap:2px;height:6px;border-radius:5px;overflow:hidden;margin:7px 0 3px}
+.sy-bar i{background:#b8c9dd}
+.sy-bar [data-kind=final]{background:var(--ws-accent)}
+.sy-bar [data-kind=mid]{background:#6794cf}
+.sy-bar [data-kind=work]{background:#98b9e6}
+.sy-details{padding:16px 4px;overflow-wrap:anywhere}
+.sy-select select{max-width:100%}
+.sy-modes,.sy-warning{padding:10px 12px;margin:10px 0 16px;background:var(--ws-selected);border-radius:8px;font-size:13px}
+.sy-warning,.sy-row span.sy-alert{background:color-mix(in srgb,#f5a623 17%,var(--ws-surface));color:var(--ws-text);border-radius:6px}
+.sy-row span.sy-alert{padding:4px}
+.sy-details table{width:100%;margin:18px 0 10px;border-collapse:collapse;text-align:left;font-size:13px}
+.sy-details th,.sy-details td{padding:8px 10px;border-bottom:1px solid var(--ws-border)}
+.sy-details th{background:var(--ws-bg);font-weight:500}
+.sy-details td:first-child{width:27%}
+.sy-details td:nth-child(2){color:var(--ws-accent);font-weight:600;width:14%}
+.sy-details>details{margin:12px 0;border-top:1px solid var(--ws-border)}
+.sy-details summary{cursor:pointer;padding:11px 0 4px;font-weight:600}
+.sy-details .sy-goal{background:color-mix(in srgb,var(--ws-selected) 46%,transparent);border:none;border-radius:10px;padding:0 14px 7px}
+.sy-fields{display:flex;flex-wrap:wrap;gap:10px}
+.sy-fields label{font-size:12px;display:grid;gap:4px;flex:1 1 100px}
+.sy-fields input{width:100%;min-width:0}
+.sy-goal output{display:block;margin:12px 0;color:var(--ws-accent)}
+.sy-text{white-space:pre-wrap;line-height:1.9;margin:8px 0 16px}
+@media(max-width:900px){
+ .workspace button.sy-row{grid-template-columns:1fr 70px;gap:6px}
+ .sy-row .sy-weights{grid-row:2;grid-column:1/-1}
+ .ws-dialog:has(.sy-dialog){padding:16px}
+ .sy-scroll{max-height:calc(88vh - 185px)}
+}

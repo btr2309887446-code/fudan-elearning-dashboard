@@ -1,0 +1,61 @@
+{
+  "name": "fudan-elearning-local",
+  "version": "0.13.3-local.1",
+  "description": "复旦 eLearning 学习看板 · 本地版",
+  "main": "./out/main/index.js",
+  "author": "eLearning Dashboard contributors",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
+    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "dist": "electron-vite build && node scripts/dist.mjs",
+    "demo": "electron-vite build && electron . --demo",
+    "test:cache": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-cache.ts",
+    "test:files": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-files.ts",
+    "test:summary": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-summary.ts",
+    "test:ignored": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-ignored.ts",
+    "test:refresh": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-refresh.ts",
+    "test:download": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-download.ts",
+    "test:syllabus": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-syllabus.ts",
+    "test:workspace": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-workspace.ts",
+    "test:workspace-ui": "npm run build && node scripts/test-workspace-ui.mjs",
+    "test:course-introduction": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-course-introduction.ts",
+    "postinstall": "node node_modules/electron/install.js",
+    "test:school-auth": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-school-auth.ts",
+    "test:credentials": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-credentials.ts",
+    "test:stability-ui": "npm run build && node scripts/test-stability-ui.mjs",
+    "test:review": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-review.ts",
+    "test": "npm run test:notes && npm run test:cache && npm run test:files && npm run test:summary && npm run test:ignored && npm run test:refresh && npm run test:download && npm run test:syllabus && npm run test:workspace && npm run test:course-introduction && npm run test:school-auth && npm run test:credentials && npm run test:review",
+    "test:notes": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON cli/test-notes.ts"
+  },
+  "dependencies": {
+    "echarts": "6.1.0",
+    "echarts-for-react": "^3.0.2",
+    "katex": "0.19.1",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "6.1.2",
+    "electron": "45.0.0",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.2",
+    "vite": "8.3.5"
+  },
+  "overrides": {
+    "katex": "$katex"
+  }
+}

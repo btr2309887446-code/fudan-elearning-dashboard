@@ -1,0 +1,8 @@
+.study-rail{order:2;width:30%;max-width:370px;padding:20px;background:var(--ws-bg);overflow:auto}
+.study-rail section{padding:18px 20px;background:var(--ws-surface);border-radius:14px;margin-bottom:15px}
+.study-rail small{display:block;font-weight:600;color:var(--ws-muted);margin-bottom:9px}
+.study-rail section button{display:block;border:none;width:100%;text-align:left;background:transparent;line-height:1.6;padding:5px 0;white-space:normal;overflow-wrap:anywhere}
+.study-rail b{font-size:36px;color:var(--ws-accent)}
+.study-rail p{color:var(--ws-muted);line-height:1.65;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.study-rail button:hover{color:var(--ws-accent)}
+@media(max-width:950px){.study-rail{padding:10px;width:32%}.study-rail section{padding:12px}}

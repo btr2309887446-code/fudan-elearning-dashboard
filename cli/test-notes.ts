@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LectureService } from '../src/main/lectures/service.ts';
+import type { Snapshot } from '../src/core/types.ts';
+import type { ResourceResult } from '../src/core/workspace.ts';
+
+const root = mkdtempSync(join(tmpdir(),'local-notes-'));
+const snap = {profile:{id:1}, courses:[{id:2,displayName:'示例课'}]} as Snapshot;
+let resources:ResourceResult[] = [];
+const service = new LectureService({root,current:()=>snap,onUpdated:()=>{},
+  onResources:(_, rows)=>{resources=rows;}});
+const dir = service.folder(1,2);
+writeFileSync(join(dir,'第一节.md'),'## 示例正文');
+writeFileSync(join(dir,'第二节.txt'),'第二份笔记');
+writeFileSync(join(dir,'忽略.json'),'{}');
+mkdirSync(join(dir,'subdir'));
+await service.sync(1);
+assert(!JSON.stringify(resources).includes('示例正文'));
+assert.equal((await service.list(1,2)).total,2);
+const ref = (await service.list(1,2,'第一')).items[0];
+assert.equal((await service.detail(1,ref)).summary,'## 示例正文');
+await service.read(1,ref);
+service.reset();
+assert((await service.detail(1,ref)).read);
+writeFileSync(join(dir,'第一节.md'),'更新正文');
+await assert.rejects(service.detail(1,ref),/刷新/);
+await service.sync(1);
+assert((await service.detail(1,ref)).updated);
+await assert.rejects(service.list(1,3));
+await assert.rejects(service.detail(1,{...ref,lectureId:'invalid'}));
+snap.profile.id=3;
+await assert.rejects(service.detail(1,ref));
+assert.equal((await service.list(3,2)).total,0);
+console.log('Local notes: filtering, account separation, read state and refresh passed.');
